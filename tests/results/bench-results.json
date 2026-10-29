@@ -1,0 +1,129 @@
+{
+ "startup_ms": {
+  "median": 85.6
+ },
+ "ping_ms": {
+  "p50": 0.0,
+  "p95": 0.0
+ },
+ "tools_list_ms": {
+  "p50": 5.4
+ },
+ "repos": {
+  "lumen-ledger (fixture)": {
+   "files": 29,
+   "lines": 352,
+   "code_sections": 64,
+   "overview_cold_ms": 10,
+   "overview_warm_ms": 1.5,
+   "search_first_ms": 0,
+   "search_warm_p50_ms": 1.0,
+   "search_warm_p95_ms": 1.8,
+   "search_with_change_check_ms": 11,
+   "server_rss_mb": 39
+  },
+  "gguf-py": {
+   "files": 25,
+   "lines": 19269,
+   "code_sections": 808,
+   "overview_cold_ms": 179,
+   "overview_warm_ms": 1.6,
+   "search_first_ms": 4,
+   "search_warm_p50_ms": 3.3,
+   "search_warm_p95_ms": 5.0,
+   "search_with_change_check_ms": 13,
+   "server_rss_mb": 50
+  },
+  "this setup": {
+   "files": 427,
+   "lines": 87579,
+   "code_sections": 3986,
+   "overview_cold_ms": 595,
+   "overview_warm_ms": 2.6,
+   "search_first_ms": 4,
+   "search_warm_p50_ms": 3.9,
+   "search_warm_p95_ms": 5.4,
+   "search_with_change_check_ms": 29,
+   "server_rss_mb": 92
+  },
+  "llama.cpp": {
+   "files": 3215,
+   "lines": 932961,
+   "code_sections": 27412,
+   "overview_cold_ms": 2102,
+   "overview_warm_ms": 51.7,
+   "search_first_ms": 1635,
+   "search_warm_p50_ms": 6.2,
+   "search_warm_p95_ms": 13.7,
+   "search_with_change_check_ms": 44,
+   "server_rss_mb": 398
+  }
+ },
+ "overhead": {
+  "repo": "llama.cpp",
+  "direct_rank_p50_ms": 1.7,
+  "via_mcp_p50_ms": 5.5,
+  "overhead_p50_ms": 3.8
+ },
+ "throughput_stdio": {
+  "calls": 1000,
+  "seconds": 2.65,
+  "calls_per_s": 378,
+  "repo": "llama.cpp",
+  "server_rss_mb": 405
+ },
+ "lru": {
+  "repos_opened": 12,
+  "kept": 6,
+  "evicted": 6,
+  "server_rss_mb": 343
+ },
+ "documents": {
+  "Speex manual": {
+   "pages": 65,
+   "first_read_ms": 123,
+   "warm_p50_ms": 1.5
+  },
+  "Ghostscript manual": {
+   "pages": 477,
+   "first_read_ms": 1452,
+   "warm_p50_ms": 0.8
+  }
+ },
+ "throughput_http": {
+  "clients": 8,
+  "calls": 480,
+  "errors": 0,
+  "seconds": 2.13,
+  "calls_per_s": 226,
+  "latency_p50_ms": 31.3,
+  "latency_p95_ms": 68.6,
+  "server_rss_mb": 358
+ },
+ "model": {
+  "codebase_ask_gguf_s": {
+   "mcp": [
+    84.2,
+    20.2,
+    16.7
+   ],
+   "cli": [
+    56.7,
+    19.7,
+    17.2
+   ]
+  },
+  "codebase_ask_llamacpp_s": {
+   "mcp": [
+    33.2,
+    21.1
+   ],
+   "cli_once": 24.6
+  },
+  "documents_ask_speex_s": [
+   51.7,
+   4.7,
+   3.6
+  ]
+ }
+}

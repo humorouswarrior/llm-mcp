@@ -1,0 +1,2529 @@
+#!/usr/bin/env python3
+"""llm-mcp — the local LLM tools of this setup as one Model Context Protocol (MCP) server.
+
+  llm-mcp                          serve over stdio (what Claude Code and most MCP clients start)
+  llm-mcp --http 8767              serve over Streamable HTTP on 127.0.0.1:8767/mcp (several clients share it)
+  llm-mcp --allow ~/code           only accept paths under these folders (repeatable)
+  llm-mcp --list-tools             print the tools and exit
+
+Register it with Claude Code:   claude mcp add llm-tools -- llm-mcp
+
+Tools: codebase_overview / codebase_search / codebase_ask / codebase_explain / codebase_docs (codeguide),
+documents_read / documents_ask / documents_summarize (docchat), regex_build / sql_build (qbuild),
+commit_message (git-ai-commit), llm_status. Every answer carries its verification result: citations checked
+against the code or the document, regexes run against tests, SQL compiled and cross-checked.
+
+Model work runs one request at a time (llama-server has one slot), in arrival order; the tools that need no
+model (overview, search, reading pages, status) run in parallel. Repository scans, search indexes and loaded
+documents are kept in memory and rebuilt only when the files change. Python standard library only.
+"""
+import argparse, collections, concurrent.futures, contextlib, fnmatch, hashlib, http.client, importlib.machinery, importlib.util
+import io, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import uuid
+import fcntl, sqlite3, ssl
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1.2.0"
+if sys.version_info < (3, 12):
+    sys.exit(f"llm-mcp needs Python 3.12 or newer (this is {sys.version.split()[0]})")
+HERE = os.path.dirname(os.path.realpath(__file__))
+PROJECTS = os.path.realpath(os.environ.get("LLM_MCP_PROJECTS") or os.path.dirname(HERE))
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # newest first
+STRUCTURED_FROM = "2025-06-18"  # structuredContent / outputSchema / title exist from this revision on
+MAX_TEXT = 24_000               # characters of text content per result (clients warn on huge tool results)
+REPO_CACHE, DOC_CACHE = 6, 12   # repositories / document sets kept in memory (least recently used dropped)…
+CACHE_MB = 1500                 # …and at most about this much memory for them (estimated), whichever comes first
+MAX_FILES = 50_000              # a folder with more files than this is refused (use exclude, or a subfolder)
+MAX_DOCUMENTS = 500             # at most this many documents per call (folders expand)
+STALL_TIMEOUT = 300             # a model call that reports no progress for this long is aborted
+MAX_MESSAGE = 16 * 1024 * 1024  # bytes per incoming stdio message
+MAX_SESSIONS = 512              # HTTP sessions at once
+RECHECK = 1.0                   # seconds during which a repository is not re-checked for changes (call bursts)
+DATA = os.path.expanduser(os.environ.get("LLM_MCP_DATA", "~/.local/share/llm-mcp"))
+TEST_TOOLS = os.environ.get("LLM_MCP_TEST") == "1"
+REAL_STDOUT = sys.stdout.buffer
+LOG = sys.stderr
+
+
+ACTIVE, ACTIVE_LOCK = set(), threading.Lock()  # calls accepted and not yet finished (for draining on shutdown)
+DRAINING = threading.Event()                   # set on SIGTERM in HTTP mode: no new calls, running ones finish
+
+
+LOG_JSON = os.environ.get("LLM_MCP_LOG_FORMAT", "text") == "json"
+
+
+def log(msg, **fields):
+    """One line on stderr (journald / docker logs): plain text, or JSON with --log-format json."""
+    try:
+        if LOG_JSON:
+            LOG.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "msg": msg, **fields}, default=str) + "\n")
+        else:
+            extra = " ".join(f"{k}={v}" for k, v in fields.items())
+            LOG.write(time.strftime("%H:%M:%S ") + f"llm-mcp: {msg}" + (f"  [{extra}]" if extra else "") + "\n")
+        LOG.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ENGINE_ERRORS = {}
+ENGINE_FILES = {"codeguide": ("codebase-guide", "codeguide"), "docchat": ("doc-chat", "docchat"),
+                "qbuild": ("query-builder", "qbuild"), "git-ai-commit": ("commit-writer", "git-ai-commit"),
+                "llm-mcp": ("mcp-server", "llm-mcp")}
+
+
+def fingerprints():
+    """Which code is deployed: a short hash and the modification date of each tool's file (the tools have no
+    version numbers of their own; the hash changes whenever the file does)."""
+    out = {}
+    for name, rel in ENGINE_FILES.items():
+        path = os.path.join(PROJECTS, *rel) if name != "llm-mcp" else os.path.realpath(__file__)
+        try:
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+            out[name] = {"sha256": digest, "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))}
+        except OSError:
+            out[name] = {"sha256": None, "modified": None}
+    return out
+
+
+
+
+def load_engine(name, *rel):
+    """Import one tool. A missing or broken tool disables only its own MCP tools, never the server."""
+    path = os.path.join(PROJECTS, *rel)
+    try:
+        return load(name, path)
+    except BaseException as e:
+        ENGINE_ERRORS[name] = f"{type(e).__name__}: {e}"[:300]
+        log(f"could not load {name} from {path}: {ENGINE_ERRORS[name]}")
+        return None
+
+
+cg = load_engine("codeguide", "codebase-guide", "codeguide")
+dc = load_engine("docchat", "doc-chat", "docchat")
+qb = load_engine("qbuild", "query-builder", "qbuild")
+GIT_AI_COMMIT = os.path.join(PROJECTS, "commit-writer", "git-ai-commit")
+if not os.path.isfile(GIT_AI_COMMIT):
+    ENGINE_ERRORS["git-ai-commit"] = f"not found: {GIT_AI_COMMIT}"
+FINGERPRINTS = fingerprints()  # taken at start-up: what this process is running, even if the files change later
+LLM_URL = f"http://{os.environ.get('LLM_HOST', '127.0.0.1')}:{os.environ.get('LLM_PORT', '8080')}"
+DC_BUDGETS = (dc.DOC_BUDGET, dc.SEARCH_BUDGET) if dc else None
+
+
+def reset_engines():
+    """After every model call: the tools were written for one run per process, so undo what accumulates."""
+    for m in (cg, dc):
+        if m is not None:
+            m.PROGRESS = None
+            m.TIMINGS.clear()  # every request's timings, appended forever
+    if dc is not None:
+        dc.DOC_BUDGET, dc.SEARCH_BUDGET = DC_BUDGETS  # shrunk by 40% after a context overflow, never restored
+
+
+# Every model request of every tool goes through http.client. Remembering each connection's socket per call
+# lets a cancel or a stall abort a request that is in flight: closing the socket makes the tool's read fail at
+# once (and llama-server stops generating when its client goes away).
+_CURRENT = threading.local()
+_http_connect = http.client.HTTPConnection.connect
+
+
+def _tracked_connect(self):
+    _http_connect(self)
+    call = getattr(_CURRENT, "call", None)
+    if call is not None:
+        call.track(self.sock)
+
+
+http.client.HTTPConnection.connect = _tracked_connect
+
+
+class ToolError(Exception):
+    """A problem the caller can fix (bad path, nothing staged…): returned as an isError result."""
+
+
+class Cancelled(BaseException):
+    """Raised inside a tool at its next progress step after the client cancelled the request."""
+
+
+# ── small helpers ──────────────────────────────────────────────────────────────
+def server_models():
+    try:
+        data = json.load(urllib.request.urlopen(LLM_URL + "/models", timeout=3))["data"]
+    except (OSError, ValueError, KeyError):
+        return {"server": False, "models": [], "loaded": None}
+    models = [{"id": m["id"], "status": m.get("status", {}).get("value", "loaded")} for m in data]
+    return {"server": True, "models": models, "loaded": next((m["id"] for m in models if m["status"] == "loaded"), None)}
+
+
+def pick_model(requested):
+    st = server_models()
+    if not st["server"]:
+        raise ToolError(f"the local LLM server is not running at {LLM_URL}: start it with `llm start`")
+    ids = [m["id"] for m in st["models"]]
+    if requested and ids and requested not in ids:
+        raise ToolError(f"unknown model {requested!r}: this server has {', '.join(ids)}")
+    return requested or st["loaded"] or "coder"
+
+
+def tool_msg(e):
+    """The one-line message of a tool's sys.exit("tool: …")."""
+    text = str(e.code if isinstance(e, SystemExit) else e).strip()
+    return re.sub(r"^(codeguide|docchat|qbuild( regex| sql)?|git-ai-commit): ", "", text) or "failed"
+
+
+def clip(text, limit=MAX_TEXT):
+    return text if len(text) <= limit else text[:limit] + f"\n… (cut at {limit:,} of {len(text):,} characters)"
+
+
+_CTX = threading.local()  # the user of the call this thread is running (set by execute)
+
+
+class Paths:
+    """Path checks: must exist, and (with --allow) be inside an allowed folder."""
+    allow = []
+
+    @classmethod
+    def resolve(cls, p, kind="any"):
+        if not isinstance(p, str) or not p.strip():
+            raise ToolError("a path is required")
+        if "\0" in p:
+            raise ToolError("a path cannot contain a NUL character")
+        full = os.path.realpath(os.path.expanduser(p.strip()))
+        inside = lambda roots: any(full == a or full.startswith(a.rstrip("/") + "/") for a in roots)  # noqa: E731
+        if cls.allow and not inside(cls.allow):
+            raise ToolError(f"{full} is outside the folders this server may read (--allow: {', '.join(cls.allow)})")
+        user = getattr(_CTX, "user", None)
+        if user is not None and user.allow and not inside(user.allow):  # each user's own folders, within the server's
+            raise ToolError(f"{full} is outside the folders {user.name} may read ({', '.join(user.allow)})")
+        if not os.path.exists(full):
+            raise ToolError(f"not found: {full}")
+        if kind == "dir" and not os.path.isdir(full):
+            raise ToolError(f"not a folder: {full}")
+        if kind == "file" and not os.path.isfile(full):
+            raise ToolError(f"not a file: {full}")
+        return full
+
+
+
+# ── users: API keys, per-user folders and limits ──────────────────────────────
+USERS_FILE = os.path.expanduser(os.environ.get("LLM_MCP_USERS", "~/.config/llm-mcp/users.json"))
+DEFAULT_MODEL_PER_HOUR, DEFAULT_CALLS_PER_MINUTE, DEFAULT_USER_QUEUE = 120, 600, 8
+
+
+class User:
+    def __init__(self, name, admin=False, allow=(), model_per_hour=None, calls_per_minute=None, max_queued=None,
+                 enabled=True, limited=True):
+        self.name, self.admin, self.allow, self.enabled = name, admin, [os.path.realpath(os.path.expanduser(a)) for a in allow], enabled
+        self.model_per_hour = model_per_hour if model_per_hour is not None else (DEFAULT_MODEL_PER_HOUR if limited else 0)
+        self.calls_per_minute = calls_per_minute if calls_per_minute is not None else (DEFAULT_CALLS_PER_MINUTE if limited else 0)
+        self.max_queued = max_queued if max_queued is not None else (DEFAULT_USER_QUEUE if limited else 0)
+
+
+LOCAL = User("local", admin=True, limited=False)       # stdio: the person who started the server
+OPEN = User("anonymous", admin=True, limited=False)     # HTTP on loopback with no keys or token configured
+LEGACY = User("token", admin=True, limited=False)       # the single --token (from before per-user keys)
+
+
+def key_hash(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+class UserStore:
+    """users.json: {"users": {name: {key_sha256, admin, allow, model_per_hour, calls_per_minute, max_queued, enabled}}}.
+    Only hashes of the keys are stored. Re-read when it changes (no restart to add a user); a broken edit keeps the
+    last good version and is reported in /health."""
+
+    def __init__(self, path=USERS_FILE):
+        self.path, self.users, self.by_hash, self.mtime, self.checked, self.error = path, {}, {}, None, 0.0, None
+        self.lock = threading.Lock()
+        self.maybe_reload(force=True)
+
+    @property
+    def active(self):
+        return bool(self.users)
+
+    def maybe_reload(self, force=False):
+        if not force and time.time() - self.checked < 2:
+            return
+        with self.lock:
+            self.checked = time.time()
+            try:
+                mtime = os.stat(self.path).st_mtime_ns
+            except OSError:
+                if self.users:
+                    log("users file disappeared: keeping the users already loaded", path=self.path)
+                return
+            if mtime == self.mtime:
+                return
+            try:
+                users, by_hash = self.parse(read_users(self.path))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                self.error = f"{type(e).__name__}: {e}"[:200]
+                log("users file is invalid: keeping the last good version", error=self.error)
+                self.mtime = mtime
+                return
+            self.users, self.by_hash, self.mtime, self.error = users, by_hash, mtime, None
+            log(f"loaded {len(users)} user(s)", path=self.path)
+
+    @staticmethod
+    def parse(data):
+        users, by_hash = {}, {}
+        for name, u in (data.get("users") or {}).items():
+            if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name) or not re.match(r"^[0-9a-f]{64}$", u["key_sha256"]):
+                raise ValueError(f"bad entry for user {name!r}")
+            user = User(name, bool(u.get("admin")), u.get("allow") or [], u.get("model_per_hour"), u.get("calls_per_minute"),
+                        u.get("max_queued"), u.get("enabled", True))
+            users[name], by_hash[u["key_sha256"]] = user, user
+        return users, by_hash
+
+    def authenticate(self, key):
+        self.maybe_reload()
+        u = self.by_hash.get(key_hash(key)) if key else None
+        return u if u and u.enabled else None
+
+    def get(self, name):
+        return self.users.get(name)
+
+
+def read_users(path):
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("users", {}), dict):
+        raise ValueError("expected {\"users\": {…}}")
+    return data
+
+
+def edit_users(path, change):
+    """Read-modify-write users.json under an exclusive lock, atomically, mode 600."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        data = read_users(path) if os.path.exists(path) else {"users": {}}
+        out = change(data["users"])
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        return out
+
+
+class RateLimits:
+    """Per user: model calls per hour and calls of any kind per minute (sliding windows)."""
+
+    def __init__(self):
+        self.lock, self.model, self.calls = threading.Lock(), collections.defaultdict(deque), collections.defaultdict(deque)
+
+    def check(self, user, is_model):
+        now = time.time()
+        with self.lock:
+            for q, window, limit, what in ((self.calls[user.name], 60, user.calls_per_minute, "calls per minute"),
+                                           (self.model[user.name], 3600, user.model_per_hour, "model calls per hour")):
+                if q is self.model[user.name] and not is_model:
+                    continue
+                while q and now - q[0] > window:
+                    q.popleft()
+                if limit and len(q) >= limit:
+                    wait = int(window - (now - q[0])) + 1
+                    return f"rate limit for {user.name}: {limit} {what}; try again in {wait} s"
+            self.calls[user.name].append(now)
+            if is_model:
+                self.model[user.name].append(now)
+        return None
+
+
+class Audit:
+    """One JSON line per call (and per failed login) in DATA/audit.log, rotated at 10 MB (5 kept). Long text
+    arguments are cut; nothing in a result is logged except whether it was verified."""
+
+    def __init__(self, path, max_bytes=10 * 2 ** 20, keep=5):
+        self.path, self.max_bytes, self.keep, self.lock, self.failed = path, max_bytes, keep, threading.Lock(), False
+
+    @staticmethod
+    def summarise(args):
+        out = {}
+        for k, v in (args or {}).items():
+            if isinstance(v, str):
+                out[k] = v if len(v) <= 200 else v[:200] + f"… ({len(v)} chars)"
+            elif isinstance(v, list):
+                out[k] = [x if not isinstance(x, str) or len(x) <= 200 else x[:200] + "…" for x in v[:10]] + (["…"] if len(v) > 10 else [])
+            else:
+                out[k] = v
+        if "schema" in out and isinstance(args.get("schema"), str):
+            out["schema"] = f"({len(args['schema'])} chars)"
+        return out
+
+    def write(self, **entry):
+        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}, default=str) + "\n"
+        with self.lock:
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                if os.path.exists(self.path) and os.path.getsize(self.path) + len(line) > self.max_bytes:
+                    for i in range(self.keep - 1, 0, -1):
+                        if os.path.exists(f"{self.path}.{i}"):
+                            os.replace(f"{self.path}.{i}", f"{self.path}.{i + 1}")
+                    os.replace(self.path, f"{self.path}.1")
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as f:
+                    f.write(line)
+                self.failed = False
+            except OSError as e:
+                if not self.failed:  # say it once, not on every call; calls never fail because of the audit log
+                    log("cannot write the audit log", error=str(e), path=self.path)
+                self.failed = True
+
+
+class Metrics:
+    """Prometheus counters and a latency histogram, rendered at /metrics."""
+    BUCKETS = (0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600)
+
+    def __init__(self):
+        self.lock, self.counters, self.hist = threading.Lock(), collections.Counter(), {}
+
+    def inc(self, name, n=1, **labels):
+        with self.lock:
+            self.counters[(name, tuple(sorted(labels.items())))] += n
+
+    def observe(self, tool, seconds):
+        with self.lock:
+            h = self.hist.setdefault(tool, [[0] * len(self.BUCKETS), 0, 0.0])
+            for i, b in enumerate(self.BUCKETS):
+                if seconds <= b:
+                    h[0][i] += 1
+            h[1] += 1
+            h[2] += seconds
+
+    @staticmethod
+    def fmt(name, labels, value):
+        esc = lambda v: str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")  # noqa: E731
+        lab = ",".join(f'{k}="{esc(v)}"' for k, v in labels)
+        return f"{name}{{{lab}}} {value}" if lab else f"{name} {value}"
+
+    def render(self, gauges):
+        helps = {"llm_mcp_calls_total": "Tool calls by tool, user and outcome", "llm_mcp_verification_total":
+                 "Results that carry a verification verdict", "llm_mcp_rate_limited_total": "Calls refused by a rate limit",
+                 "llm_mcp_auth_failures_total": "Requests with a missing or wrong key", "llm_mcp_cache_events_total": "Cache events",
+                 "llm_mcp_jobs_total": "Background jobs by final status"}
+        out = []
+        with self.lock:
+            names = sorted({n for n, _ in self.counters})
+            for name in names:
+                out += [f"# HELP {name} {helps.get(name, name)}", f"# TYPE {name} counter"]
+                out += [self.fmt(name, labels, v) for (n, labels), v in sorted(self.counters.items()) if n == name]
+            if self.hist:
+                out += ["# HELP llm_mcp_call_duration_seconds Call duration by tool", "# TYPE llm_mcp_call_duration_seconds histogram"]
+                for tool, (counts, n, total) in sorted(self.hist.items()):
+                    out += [self.fmt("llm_mcp_call_duration_seconds_bucket", (("le", b), ("tool", tool)), c) for b, c in zip(self.BUCKETS, counts)]
+                    out += [self.fmt("llm_mcp_call_duration_seconds_bucket", (("le", "+Inf"), ("tool", tool)), n),
+                            self.fmt("llm_mcp_call_duration_seconds_sum", (("tool", tool),), round(total, 6)),
+                            self.fmt("llm_mcp_call_duration_seconds_count", (("tool", tool),), n)]
+        for name, (help_, value, labels) in gauges.items():
+            out += [f"# HELP {name} {help_}", f"# TYPE {name} gauge", self.fmt(name, tuple(sorted(labels.items())), value)]
+        return "\n".join(out) + "\n"
+
+
+USERS, RATES, METRICS = None, RateLimits(), Metrics()
+AUDIT = Audit(os.environ.get("LLM_MCP_AUDIT") or os.path.join(DATA, "audit.log"),
+              max_bytes=int(os.environ.get("LLM_MCP_AUDIT_MAX_BYTES") or 10 * 2 ** 20))
+
+
+class Stats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.calls = collections.defaultdict(lambda: {"calls": 0, "errors": 0, "total_ms": 0.0, "max_ms": 0.0})
+        self.cache = collections.Counter()
+        self.max_queue = 0
+
+    def record(self, tool, ms, error):
+        with self.lock:
+            c = self.calls[tool]
+            c["calls"] += 1
+            c["errors"] += bool(error)
+            c["total_ms"] += ms
+            c["max_ms"] = max(c["max_ms"], ms)
+
+    def snapshot(self):
+        with self.lock:
+            return {"uptime_s": round(time.time() - self.started), "max_llm_queue": self.max_queue,
+                    "cache": dict(self.cache),
+                    "tools": {t: {"calls": c["calls"], "errors": c["errors"], "avg_ms": round(c["total_ms"] / c["calls"], 1),
+                                  "max_ms": round(c["max_ms"], 1)} for t, c in sorted(self.calls.items())}}
+
+
+STATS = Stats()
+
+
+# ── caches: repositories and documents ─────────────────────────────────────────
+class RepoEntry:
+    def __init__(self, root, exclude, vendored):
+        self.root, self.exclude, self.vendored = root, list(exclude), vendored
+        self.lock = threading.RLock()
+        self.repo, self.fp, self.checked = None, None, 0.0
+        self._index, self.summaries_for, self._overview, self._building = None, None, None, None
+        self.used = time.time()
+
+    def fingerprint(self):
+        """Every file's path, size and mtime: cheap (llama.cpp: ~50 ms) compared with a scan (~2 s)."""
+        if not os.path.exists(os.path.join(self.root, ".git")):
+            too_big(self.root)  # e.g. a home folder: refuse fast, before codeguide walks all of it
+        paths, _ = cg.list_paths(self.root, self.vendored)
+        if len(paths) > MAX_FILES:
+            raise ToolError(f"{self.root} has {len(paths):,} files, more than this server reads (--max-files {MAX_FILES:,}): "
+                            "pass `exclude` patterns or a subfolder")
+        h = hashlib.sha1()
+        for p in sorted(paths):
+            if any(fnmatch.fnmatch(p, pat) or p.startswith(pat.rstrip("*/") + "/") for pat in self.exclude):
+                continue
+            try:
+                st = os.stat(os.path.join(self.root, p))
+            except OSError:
+                continue
+            h.update(f"{p}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+        return h.hexdigest()
+
+    def get(self):
+        with self.lock:
+            self.used = time.time()
+            if self.repo is not None and time.time() - self.checked < RECHECK:
+                STATS.cache["repo_hit"] += 1
+                return self.repo
+            fp = self.fingerprint()
+            self.checked = time.time()
+            if self.repo is not None and fp == self.fp:
+                STATS.cache["repo_hit"] += 1
+                return self.repo
+            STATS.cache["repo_scan"] += 1
+            try:
+                repo = cg.scan(self.root, self.vendored, self.exclude)
+            except SystemExit as e:
+                raise ToolError(tool_msg(e))
+            if not repo.files:
+                raise ToolError(f"no source files found in {self.root}")
+            self.repo, self.fp, self._index, self.summaries_for, self._overview = repo, fp, None, None, None
+            self.text_bytes = sum(len(f.text) for f in repo.files)
+            return repo
+
+    def estimate_mb(self):
+        """Memory held, estimated from the code's size (measured on llama.cpp's 35.7 MB of code: 4.0× for the scan,
+        8.7× with the search index)."""
+        return getattr(self, "text_bytes", 0) * (9 if self._index is not None else 4) / 2 ** 20
+
+    def index(self, model):
+        """The search index, built with the file summaries of `model` (codeguide docs caches them per model).
+        Built outside the lock, by one thread; calls that arrive meanwhile wait for that build instead of repeating it."""
+        while True:
+            with self.lock:
+                repo = self.get()
+                if self._index is not None and self.summaries_for == model:
+                    STATS.cache["index_hit"] += 1
+                    return repo, self._index
+                building = self._building
+                if building is None:
+                    building = self._building = threading.Event()
+                    break
+            building.wait()  # someone else is building it: use theirs (loop re-checks the model and freshness)
+        try:
+            for f in repo.files:
+                f.summary, f.role, f.key_symbols = "", "", []
+            cg.load_cached_summaries(repo, model)
+            index = cg.Index(repo)
+            STATS.cache["index_build"] += 1
+            with self.lock:
+                if self.repo is repo:  # not rescanned meanwhile
+                    self._index, self.summaries_for = index, model
+            return repo, index
+        finally:
+            with self.lock:
+                self._building = None
+            building.set()
+
+    def prebuild(self, model="coder"):
+        """Build the search index in the background (after an overview, a search usually follows)."""
+        if self._index is None and self._building is None:
+            POOL.submit(lambda: self.index(model))
+
+    def session(self, model):
+        """A codeguide Session that reuses the cached index (no second copy) and starts with no history."""
+        repo, index = self.index(model)
+        s = cg.Session.__new__(cg.Session)
+        s.repo, s.model, s.index, s.history = repo, model, index, []
+        s.cached = sum(1 for f in repo.files if f.summary)
+        s.map = cg.repo_map(repo)
+        return s
+
+    def invalidate_summaries(self):
+        with self.lock:
+            self._index, self.summaries_for, self._overview = None, None, None
+
+
+def too_big(root):
+    """Count files the way codeguide walks a folder that isn't a git repository, stopping past the limit."""
+    n = 0
+    for _, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in cg.SKIP_DIRS and not d.startswith(".")]
+        n += len(files)
+        if n > MAX_FILES:
+            raise ToolError(f"{root} has more than {MAX_FILES:,} files (--max-files): pass `exclude` patterns or a subfolder")
+
+
+class Cache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.repos = collections.OrderedDict()
+        self.docs = collections.OrderedDict()
+        self.loading = {}  # document sets being loaded: key → Event (one load, others wait for it)
+
+    def estimate_mb(self):
+        with self.lock:
+            return sum(e.estimate_mb() for e in self.repos.values()) + \
+                sum(sum(map(len, c.pages)) * 3 / 2 ** 20 for c in self.docs.values())
+
+    def enforce_budget(self):
+        """Drop the least recently used repositories / documents while the estimate is over --cache-mb (the newest
+        of each always stays: it's what is being worked on)."""
+        while self.estimate_mb() > CACHE_MB:
+            with self.lock:
+                if len(self.repos) > 1:
+                    self.repos.popitem(last=False)
+                    STATS.cache["repo_evicted_memory"] += 1
+                elif len(self.docs) > 1:
+                    self.docs.popitem(last=False)
+                    STATS.cache["docs_evicted_memory"] += 1
+                else:
+                    return
+
+    def repo(self, path, exclude=(), vendored=False):
+        root = Paths.resolve(path, "dir")
+        key = (root, tuple(sorted(exclude)), bool(vendored))
+        with self.lock:
+            e = self.repos.get(key)
+            if e is None:
+                e = self.repos[key] = RepoEntry(root, exclude, vendored)
+                while len(self.repos) > REPO_CACHE:
+                    self.repos.popitem(last=False)
+                    STATS.cache["repo_evicted"] += 1
+            self.repos.move_to_end(key)
+        return e
+
+    def documents(self, paths):
+        """A docchat Chat over these files (folders expand to their documents), reused while none changed."""
+        if isinstance(paths, str):
+            paths = [paths]
+        full = [Paths.resolve(p) for p in paths]
+        try:
+            files = dc.expand_inputs(full)
+        except SystemExit as e:
+            raise ToolError(tool_msg(e))
+        if len(files) > MAX_DOCUMENTS:
+            raise ToolError(f"{len(files):,} documents, more than one call reads (--max-documents {MAX_DOCUMENTS}): "
+                            "pass fewer files or a narrower folder")
+        for f in files:
+            if os.path.splitext(f)[1].lower() not in dc.FORMATS:
+                raise ToolError(f"unsupported format: {f} (use {', '.join(sorted(dc.FORMATS))})")
+        try:
+            key = tuple((f, os.stat(f).st_size, os.stat(f).st_mtime_ns) for f in files)
+        except OSError as e:
+            raise ToolError(f"cannot read {e.filename}: {e.strerror}")
+        while True:
+            with self.lock:
+                chat = self.docs.get(key)
+                if chat is not None:
+                    self.docs.move_to_end(key)
+                    STATS.cache["docs_hit"] += 1
+                    return chat
+                wait = self.loading.get(key)
+                if wait is None:
+                    wait = self.loading[key] = threading.Event()
+                    break
+            wait.wait()  # the same documents are being loaded (OCR can take minutes): don't load them twice
+        try:
+            STATS.cache["docs_load"] += 1
+            try:
+                chat = dc.Chat(files, None)
+            except SystemExit as e:
+                raise ToolError(tool_msg(e))
+            with self.lock:
+                self.docs[key] = chat
+                while len(self.docs) > DOC_CACHE:
+                    self.docs.popitem(last=False)
+                    STATS.cache["docs_evicted"] += 1
+            return chat
+        finally:
+            with self.lock:
+                self.loading.pop(key, None)
+            wait.set()
+
+
+CACHE = Cache()
+
+
+# ── the tools ──────────────────────────────────────────────────────────────────
+def S(type_, desc, **kw):
+    return {"type": type_, "description": desc, **kw}
+
+
+REPO = S("string", "Path of the repository (or any source folder). Absolute, or relative to the server's working folder.",
+         maxLength=1000)
+EXCLUDE = S("array", "Glob patterns of repository paths to leave out, e.g. [\"generated/*\"].",
+            items={"type": "string", "maxLength": 200}, maxItems=50)
+MODEL = S("string", "coder, fast or chat. Default: the model llama-server has loaded (no swap).", maxLength=40)
+PATHS = S("array", "Document files or folders (.pdf, .docx, .html, .txt, .md, .rst). Folders are read recursively.",
+          items={"type": "string", "maxLength": 1000}, minItems=1, maxItems=50)
+CHECK = {"type": "object", "properties": {"status": {"type": "string"}, "quote": {"type": "string"}}}
+
+
+class Tool:
+    def __init__(self, name, title, description, params, required, fn, render, kind="local", output=None,
+                 read_only=True):
+        self.name, self.title, self.description, self.fn, self.render, self.kind = name, title, description, fn, render, kind
+        self.engine = {"codebase": "codeguide", "explain": "codeguide", "documents": "docchat", "job": None, "regex": "qbuild", "sql": "qbuild",
+                       "commit": "git-ai-commit"}.get(name.split("_")[0])
+        if kind == "llm":  # any model tool can run as a background job (results kept; survives a restart)
+            params = {**params, "background": {"type": "boolean", "description":
+                      "Run as a background job: returns a job_id at once; get the result with job_status. Queued jobs "
+                      "survive a server restart. Use it for slow calls (e.g. codebase_docs)."}}
+        self.input_schema = {"type": "object", "properties": params, "required": required, "additionalProperties": False}
+        self.output_schema = {"type": "object", "properties": output or {}}
+        self.annotations = {"title": title, "readOnlyHint": read_only, "destructiveHint": False,
+                            "idempotentHint": read_only, "openWorldHint": False}
+
+    def describe(self, version):
+        d = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
+        if version >= "2025-03-26":
+            d["annotations"] = self.annotations
+        if version >= STRUCTURED_FROM:
+            d["title"] = self.title
+            d["outputSchema"] = self.output_schema
+        return d
+
+
+def overview_of(entry):
+    with entry.lock:
+        repo = entry.get()
+        if entry._overview is not None:
+            STATS.cache["overview_hit"] += 1
+            return entry._overview
+        langs, total = collections.Counter(), 0
+        for f in repo.files:
+            langs[f.lang] += len(f.lines)
+            total += len(f.lines)
+        edges = repo.module_edges()
+        mods = []
+        for m, fs in repo.modules.items():
+            types = sorted((s for f in fs for s in f.symbols if s[1] in ("class", "type")), key=lambda s: s[2])[:3]
+            mods.append({"name": m, "files": len(fs), "lines": sum(len(f.lines) for f in fs), "main_types": [s[0] for s in types]})
+        mods.sort(key=lambda m: -m["lines"])
+        entry._overview = {
+            "root": repo.root, "git": repo.is_git, "files": len(repo.files), "lines": total,
+            "definitions": sum(len(f.symbols) for f in repo.files), "skipped": dict(repo.skipped),
+            "languages": [{"language": l, "lines": n} for l, n in langs.most_common(12)],
+            "modules_total": len(mods), "modules": mods[:40],  # largest first; agents' context is precious
+            "module_edges_total": len(edges),
+            "module_edges": [{"from": a, "to": b, "imports": n} for (a, b), n in sorted(edges.items(), key=lambda e: (-e[1], e[0]))][:60],
+            "entry_points": cg.entry_points(repo)[:20], "commands": cg.commands(repo)[:15],
+            "most_changed": [{"path": p, "commits": n} for p, n in cg.git_activity(repo)],
+            "mermaid": cg.mermaid_modules(repo)}
+        return entry._overview
+
+
+def t_overview(ctx, repo, exclude=(), include_vendored=False):
+    entry = CACHE.repo(repo, exclude, include_vendored)
+    out = overview_of(entry)
+    entry.prebuild()
+    return out
+
+
+def r_overview(o):
+    out = [f"{o['root']}: {o['files']:,} files, {o['lines']:,} lines, {o['definitions']:,} definitions, "
+           f"{o['module_edges_total']} module-to-module dependencies"
+           + (" (git)" if o["git"] else ""),
+           "Languages: " + ", ".join(f"{l['language']} {l['lines']:,}" for l in o["languages"][:8]),
+           f"\nModules ({o['modules_total']}, largest first; 'uses' = imports):"]
+    uses = collections.defaultdict(list)
+    for e in o["module_edges"]:
+        uses[e["from"]].append(e["to"])
+    out += [f"- {m['name']}: {m['files']} files, {m['lines']:,} lines" + (f"; uses {', '.join(uses[m['name']][:6])}" if uses[m["name"]] else "")
+            + (f"; types {', '.join(m['main_types'])}" if m["main_types"] else "") for m in o["modules"][:40]]
+    if o["entry_points"]:
+        out += ["\nEntry points:"] + [f"- {e['path']}: {e['why']}" for e in o["entry_points"][:15]]
+    if o["commands"]:
+        out += ["\nCommands documented in the repository:"] + [f"- `{c['command']}` ({c['source']})" for c in o["commands"][:15]]
+    if o["most_changed"]:
+        out += ["\nMost changed files (6 months): " + ", ".join(f"{h['path']} ({h['commits']})" for h in o["most_changed"][:8])]
+    out += ["\nModule dependency diagram (Mermaid):", "```mermaid", o["mermaid"], "```"]
+    return "\n".join(out)
+
+
+def t_search(ctx, repo, query, limit=8, exclude=(), model=None):
+    entry = CACHE.repo(repo, exclude)
+    if not query.strip():
+        raise ToolError("the query is empty")
+    r, index = entry.index(model or "coder")
+    results, seen = [], set()
+    for i in index.rank(query):
+        c = index.chunks[i]
+        key = (c["file"], c["start"])
+        if key in seen:
+            continue
+        seen.add(key)
+        f = r.by_path[c["file"]]
+        end = min(c["end"], c["start"] + (14 if limit <= 10 else 6))  # many results: shorter excerpts
+        results.append({"file": c["file"], "start_line": c["start"], "end_line": c["end"], "label": c["label"],
+                        "file_summary": f.summary, "lines": [cg.clip(l) for l in f.lines[c["start"] - 1:end]]})
+        if len(results) >= limit:
+            break
+    return {"query": query, "results": results, "chunks_searched": len(index.chunks)}
+
+
+def r_search(o):
+    if not o["results"]:
+        return f"No code matches {o['query']!r} (searched {o['chunks_searched']:,} code sections)."
+    out = [f"{len(o['results'])} best matches for {o['query']!r} ({o['chunks_searched']:,} code sections searched):"]
+    for x in o["results"]:
+        out.append(f"\n{x['file']}:{x['start_line']}-{x['end_line']}  ({x['label']})" + (f"\n  {x['file_summary']}" if x["file_summary"] else ""))
+        out += [f"  {x['start_line'] + k:>5}│ {l}" for k, l in enumerate(x["lines"])]
+        if x["end_line"] > x["start_line"] + len(x["lines"]) - 1:
+            out.append("        …")
+    return "\n".join(out)
+
+
+def t_ask(ctx, repo, question, model=None, exclude=()):
+    if not question.strip():
+        raise ToolError("the question is empty")
+    entry = CACHE.repo(repo, exclude)
+    model = pick_model(model)
+    res = entry.session(model).ask(question)
+    return {"answer": res["answer"], "found": res["found"], "verified": res["verified"],
+            "citations": [{"file": c["file"], "start_line": c["start_line"], "end_line": c["end_line"], "quote": c["quote"],
+                           "status": c["status"], "moved_from": c.get("moved_from")} for c in res["checks"]],
+            "unverified_names": res.get("unverified_names", []), "files_read": res["files_read"],
+            "searches": res.get("searches", 1), "model": model}
+
+
+def r_ask(o):
+    head = o["answer"] if o["found"] else f"Not found in the code that was read. {o['answer']}"
+    out = [head, ""]
+    for c in o["citations"]:
+        mark = "✓" if c["status"] == "ok" else "✗ NOT IN THE CODE"
+        out.append(f"{mark} {c['file']}:{c['start_line']}" + (f"-{c['end_line']}" if c["end_line"] > c["start_line"] else "")
+                   + f"  `{' '.join(c['quote'].split())[:160]}`" + (f" (model said {c['moved_from']})" if c.get("moved_from") else ""))
+    if o["unverified_names"]:
+        out.append(f"Names not found anywhere in the repository: {', '.join(o['unverified_names'])}")
+    if o["citations"]:
+        bad = sum(c["status"] != "ok" for c in o["citations"])
+        out.append("Every cited line was found in the code." if not bad else f"{bad} citation(s) could not be found in the code.")
+    out.append(f"({o['model']}; read {len(o['files_read'])} files{'; searched twice' if o['searches'] > 1 else ''})")
+    return "\n".join(out)
+
+
+def t_explain(ctx, repo, file, symbol=None, model=None):
+    entry = CACHE.repo(repo)
+    r = entry.get()
+    rel = os.path.relpath(os.path.realpath(os.path.join(r.root, os.path.expanduser(file))), r.root).replace(os.sep, "/")
+    if rel not in r.by_path:
+        raise ToolError(f"{file} is not a source file of {r.root}")
+    if symbol:
+        f = r.by_path[rel]
+        if not any(s[0] == symbol or s[0].split(".")[-1] == symbol for s in f.symbols):
+            names = ", ".join(s[0] for s in f.symbols[:30])
+            raise ToolError(f"no definition named {symbol!r} in {rel}" + (f" (found: {names})" if names else ""))
+    model = pick_model(model)
+    entry.index(model)  # summaries of this model for the "uses / used by" context
+    res = cg.explain(r, model, rel, symbol or None)
+    return {**res, "all_steps_verified": all(s["status"] == "ok" for s in res["steps"]), "model": model}
+
+
+def r_explain(o):
+    what = f"{o['symbol']} in {o['file']} (lines {o['lines'][0]}-{o['lines'][1]})" if o["symbol"] else o["file"]
+    out = [what, "", o["summary"], ""]
+    for i, s in enumerate(o["steps"], 1):
+        out.append(f"{i}. {'✓' if s['status'] == 'ok' else '✗'} line {s['start_line']}: `{s['quote'].strip()[:120]}`\n   {s['text']}")
+    if o["watch_out"]:
+        out += ["", "Watch out:"] + [f"- {w}" for w in o["watch_out"]]
+    out += ["", f"Uses: {', '.join(o['uses'][:10]) or 'nothing in this repository'}",
+            f"Used by: {', '.join(o['used_by'][:10]) or 'no file'}"]
+    if o["unverified"]:
+        out.append(f"Names not found in the repository: {', '.join(o['unverified'])}")
+    out.append("Every quoted line is in the code." if o["all_steps_verified"] else "Some quoted lines were NOT found in the code.")
+    return "\n".join(out)
+
+
+def t_docs(ctx, repo, out=None, max_files=250, model=None):
+    entry = CACHE.repo(repo)
+    r = entry.get()
+    model = pick_model(model)
+    who = getattr(getattr(_CTX, "user", None), "name", "local")
+    dest = os.path.realpath(os.path.expanduser(out)) if out else \
+        os.path.join(DATA, "docs", who, f"{r.name}-{hashlib.sha1(r.root.encode()).hexdigest()[:8]}")  # one folder per user
+    if os.path.exists(dest) and not os.path.isdir(dest):
+        raise ToolError(f"not a folder: {dest}")
+    if Paths.allow and out:
+        Paths.resolve(os.path.dirname(dest) if not os.path.exists(dest) else dest)
+    try:
+        res = cg.write_docs(r, model, dest, max(1, int(max_files)))
+    except OSError as e:  # e.g. a read-only mount, or no permission
+        raise ToolError(f"cannot write the docs to {dest}: {e.strerror}. Choose another `out` folder.")
+    finally:
+        entry.invalidate_summaries()  # new summaries were written: the next search uses them
+    return {"out": dest, "files": [os.path.join(dest, f) for f in res["files"]] + [os.path.join(dest, "codeguide.json")],
+            "seconds": res["seconds"], "unverified_names": res["unverified"], "model": model}
+
+
+def r_docs(o):
+    return "\n".join([f"Wrote the docs to {o['out']} in {o['seconds']:.0f} s with {o['model']}:"] +
+                     [f"- {f}" for f in o["files"]] +
+                     ([f"Names the model used that are not in the repository: {', '.join(o['unverified_names'])}"]
+                      if o["unverified_names"] else ["Every name the model used exists in the repository."]))
+
+
+def t_changes(ctx, repo, base=None, head=None, uncommitted=False, model=None):
+    folder = Paths.resolve(repo, "dir")
+    r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ToolError(f"not a git repository: {folder}")
+    root = Paths.resolve(r.stdout.strip(), "dir")  # git works on the whole repository: it must be allowed too
+    entry = CACHE.repo(root)
+    chosen = {}
+
+    def choose():
+        chosen["model"] = pick_model(model)
+        return chosen["model"]
+    try:
+        res = cg.explain_changes(root, choose, base or None, head or None, bool(uncommitted), repo=entry.get())
+        return {**res, "model": chosen.get("model")}
+    except cg.GitError as e:
+        raise ToolError(str(e))
+
+
+def r_changes(o):
+    out = [f"{o['base']} → {o['head']}: {o['files_changed']} files, +{o['added']} -{o['deleted']}"]
+    out += [f"  {c['sha']} {c['subject']}" for c in o["commits"][:10]]
+    out += ["", o["summary"], ""]
+    for f in o["files"]:
+        syms = "; ".join(f"{k.split('_')[1]}: {', '.join(f[k][:6])}" for k in ("symbols_added", "symbols_removed", "symbols_changed") if f[k])
+        out.append(f"- {f['status']} {f['path']}" + (f" (from {f['old_path']})" if f.get("old_path") else "") +
+                   f" +{f['added']} -{f['deleted']}" + (" binary" if f["binary"] else "") + (f"; {syms}" if syms else ""))
+    for ch in o.get("changes", []):
+        out.append(f"\n{ch['file']}: {ch['what']}")
+        out += [f"  {'✓' if c['status'] == 'ok' else '✗ NOT IN THE DIFF'} {c['side']} line {c['line']}: `{' '.join(c['quote'].split())[:120]}`"
+                for c in ch["citations"]]
+    if o.get("risks"):
+        out.append("\nFor the reviewer:")
+        out += [f"- {r['text']}  ({'✓' if r['citation']['status'] == 'ok' else '✗'} {r['citation'].get('file')} "
+                f"{r['citation']['side']} {r['citation']['line']})" for r in o["risks"]]
+    if o.get("unverified_names"):
+        out.append(f"Names found neither in the repository nor in the diff: {', '.join(o['unverified_names'])}")
+    if o.get("truncated"):
+        out.append("(The diff was too long to show in full; every file's start was shown.)")
+    if o["files_changed"]:
+        out.append("Every cited line is in the diff." if o["verified"] else "Some cited lines are NOT in the diff.")
+    return "\n".join(out)
+
+
+def t_read(ctx, paths, pages=None, max_chars=20_000):
+    chat = CACHE.documents(paths)
+    lib = chat.lib
+    if pages:
+        try:
+            idx = lib.find(pages)
+        except (IndexError, ValueError, SystemExit) as e:
+            raise ToolError(tool_msg(e) if isinstance(e, SystemExit) else str(e))
+    else:
+        idx = list(range(len(lib.pages)))
+    out, used, truncated = [], 0, False
+    for i in idx:
+        text = lib.pages[i]
+        if used + len(text) > max_chars:
+            truncated = True
+            if not out:
+                out.append({"file": lib.where[i][0], "page": lib.where[i][1], "text": text[:max_chars]})
+            break
+        out.append({"file": lib.where[i][0], "page": lib.where[i][1], "text": text})
+        used += len(text)
+    return {"documents": [{"name": n, "pages": c} for n, c in lib.files], "pages": out, "truncated": truncated,
+            "next_page": (f"{lib.where[idx[len(out)]][0]} {lib.where[idx[len(out)]][1]}" if lib.multi else
+                          str(lib.where[idx[len(out)]][1])) if truncated and len(out) < len(idx) else None}
+
+
+def r_read(o):
+    out = ["Documents: " + ", ".join(f"{d['name']} ({d['pages']} pages)" for d in o["documents"])]
+    for p in o["pages"]:
+        out += [f"\n--- {p['file']} page {p['page']} ---", p["text"]]
+    if o["truncated"]:
+        out.append(f"\n(cut to fit; continue with pages starting at {o['next_page']})" if o["next_page"] else "\n(cut to fit)")
+    return "\n".join(out)
+
+
+def doc_result(res, model):
+    return {"answer": res.get("answer", ""), "found": res.get("found", False), "verified": res.get("verified", False),
+            "citations": [{"file": c.get("file"), "page": c.get("page"), "quote": c.get("quote", ""), "status": c.get("status")}
+                          for c in res.get("checks", [])],
+            "pages_read": res.get("pages_read"), "searched": bool(res.get("partial")), "model": model}
+
+
+def t_doc_ask(ctx, paths, question, model=None):
+    if not question.strip():
+        raise ToolError("the question is empty")
+    chat = CACHE.documents(paths)
+    chat.model, chat.history = pick_model(model), []
+    return doc_result(chat.ask(question), chat.model)
+
+
+def t_doc_summary(ctx, paths, model=None):
+    chat = CACHE.documents(paths)
+    chat.model, chat.history = pick_model(model), []
+    return doc_result(chat.summarize(), chat.model)
+
+
+def r_doc(o):
+    head = o["answer"] if o["found"] else f"Not found in the document. {o['answer']}"
+    out = [head, ""]
+    for c in o["citations"]:
+        where = f"{c['file']} p. {c['page']}" if c.get("file") else f"p. {c['page']}"
+        mark = {"ok": "✓", "close": "≈"}.get(c["status"], "✗ NOT IN THE DOCUMENT")
+        out.append(f"{mark} {where}: \"{' '.join(c['quote'].split())[:200]}\"")
+    if o["citations"]:
+        out.append("Every quote was found in the document." if o["verified"] else "Some quotes could not be found in the document.")
+    pr = o["pages_read"]
+    out.append(f"({o['model']}; " + ("read the whole document" if pr == "all" or not o["searched"] else f"searched, read {len(pr)} pages") + ")")
+    return "\n".join(out)
+
+
+@contextlib.contextmanager
+def captured(ctx):
+    """qbuild prints its result (JSON) to stdout and its progress to stderr: catch both."""
+    out = io.StringIO()
+
+    class Lines(io.TextIOBase):
+        def write(self, s):
+            for line in s.splitlines():
+                if line.strip():
+                    ctx.progress(re.sub(r"\033\[[\d;]*m", "", line).strip())
+            return len(s)
+    old = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = out, Lines()
+    try:
+        yield out
+    finally:
+        sys.stdout, sys.stderr = old
+
+
+def run_qbuild(ctx, fn, ns):
+    with captured(ctx) as out:
+        try:
+            fn(ns)
+        except SystemExit as e:
+            if e.code not in (None, 0, 1):
+                raise ToolError(tool_msg(e))
+    text = out.getvalue()
+    try:
+        return json.loads(text[text.index("{"):])
+    except ValueError:
+        raise ToolError("qbuild returned no result")
+
+
+def t_regex(ctx, description, match=(), no_match=(), model=None):
+    if not description.strip():
+        raise ToolError("the description is empty")
+    model = pick_model(model)
+    ns = argparse.Namespace(description=description, match=list(match), no_match=list(no_match), on=None, model=model,
+                            no_tests=False, json=True)
+    res = run_qbuild(ctx, qb.cmd_regex, ns)
+    return {"pattern": res["pattern"], "flags": res.get("flags", ""), "explanation": res.get("explanation", ""),
+            "verified": bool(res.get("verified_against_tests")), "passes_your_examples": res.get("verified_against_user_examples"),
+            "independent_tests": res.get("independent_tests", 0), "attempts": res.get("attempts"),
+            "tests": [{"text": t["text"], "should_match": t["expect"], "matches": t["got"], "source": t["source"]}
+                      for t in res.get("tests", []) if not t.get("overruled")], "model": model}
+
+
+def r_regex(o):
+    fails = [t for t in o["tests"] if t["matches"] != t["should_match"]]
+    out = [f"Pattern: {o['pattern']}" + (f"   flags: {o['flags']}" if o["flags"] else ""), o["explanation"], "",
+           ("VERIFIED" if o["verified"] else "NOT VERIFIED") + f": {len(o['tests']) - len(fails)}/{len(o['tests'])} test strings behave as "
+           f"expected ({o['independent_tests']} written independently of the pattern), after {o['attempts']} attempt(s)."]
+    out += [f"✗ {t['text']!r} should {'' if t['should_match'] else 'not '}match ({t['source']})" for t in fails[:10]]
+    return "\n".join(out)
+
+
+def t_sql(ctx, question, db=None, schema=None, run=False, limit=20, dialect="sqlite", model=None):
+    if not question.strip():
+        raise ToolError("the question is empty")
+    if bool(db) == bool(schema):
+        raise ToolError("give exactly one of `db` (a SQLite file: its schema is read, it is never written) "
+                        "or `schema` (CREATE TABLE statements)")
+    db_path = Paths.resolve(db, "file") if db else None
+    model = pick_model(model)
+    tmp = None
+    if schema:
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False)
+        tmp.write(schema)
+        tmp.close()
+    try:
+        ns = argparse.Namespace(question=question, db=db_path, schema=tmp.name if tmp else None, run=bool(run) and bool(db_path),
+                                limit=int(limit), dialect=dialect, no_cross_check=False, json=True, model=model)
+        res = run_qbuild(ctx, qb.cmd_sql, ns)
+    finally:
+        if tmp:
+            os.unlink(tmp.name)
+    return {"sql": res["sql"].strip(), "explanation": res.get("explanation", ""), "verified": bool(res.get("verified")),
+            "cross_check": res.get("cross_check"), "attempts": res.get("attempts"),
+            "checks": res.get("checks", []), "model": model,
+            "rows": [[c if not isinstance(c, str) or len(c) <= 500 else c[:500] + "…" for c in row] for row in res["rows"]]
+            if res.get("rows") else res.get("rows")}
+
+
+def r_sql(o):
+    out = ["```sql", o["sql"], "```", o["explanation"], ""]
+    out += [f"{'✓' if c['ok'] else '✗'} {c['check']}" + (f" ({c['detail']})" if c.get("detail") else "") for c in o["checks"]]
+    out.append(("VERIFIED" if o["verified"] else "NOT VERIFIED") + f" after {o['attempts']} attempt(s).")
+    if o["rows"] is not None:
+        out += ["", f"Result rows (read-only, first {len(o['rows'])}):"] + [" | ".join(map(str, r)) for r in o["rows"][:50]]
+    return "\n".join(out)
+
+
+def t_commit(ctx, repo, body=False, hint=None, model=None):
+    root = Paths.resolve(repo, "dir")
+    r = subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    if r.stdout.strip() != "true":
+        raise ToolError(f"not inside a git repository: {root}")
+    if subprocess.run(["git", "-C", root, "diff", "--cached", "--quiet"]).returncode == 0 and \
+            not os.path.exists(os.path.join(root, ".git", "REVERT_HEAD")):
+        raise ToolError("nothing is staged: `git add` the changes first")
+    model = pick_model(model)
+    cmd = [sys.executable, GIT_AI_COMMIT, "--print", "--model", model] + (["--body"] if body else []) + \
+          ([f"--hint={hint}"] if hint else [])  # one argument: a hint starting with "-" isn't read as an option
+    ctx.progress(f"asking {model} for a commit message…")
+    p = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ctx.track(p)  # killed if the call is cancelled or stalls
+    while True:
+        try:
+            out, err = p.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            try:
+                ctx.check()
+            except Cancelled:
+                p.kill()
+                p.wait()
+                raise
+    if p.returncode != 0 or not out.strip():
+        raise ToolError(tool_msg(SystemExit((err.strip().splitlines() or ["git-ai-commit failed"])[-1])))
+    message = out.strip()
+    return {"message": message, "subject": message.splitlines()[0],
+            "conventional": bool(re.match(r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)\s]+\))?!?: \S", message)),
+            "model": model}
+
+
+def r_commit(o):
+    return o["message"] + "\n\n(Not committed. Commit it with: git commit -m \"<subject>\"" + \
+        (", or `git ai-commit` to review interactively)" if o["conventional"] else ")")
+
+
+def t_status(ctx):
+    st = server_models()
+    with CACHE.lock:
+        roots = [e.root for e in CACHE.repos.values()]
+        cached = {"repositories": roots if ctx.user.admin else len(roots), "document_sets": len(CACHE.docs)}
+    return {"llm_server": st["server"], "url": LLM_URL, "loaded_model": st["loaded"], "models": st["models"],
+            "queue": WORKER.depth(), "cached": {**cached, "estimated_mb": round(CACHE.estimate_mb())},
+            "server_stats": STATS.snapshot(), "version": VERSION, "unavailable": dict(ENGINE_ERRORS), "tools": FINGERPRINTS,
+            "worker_alive": bool(WORKER.thread and WORKER.thread.is_alive()),
+            "limits": {"stall_timeout_s": WORKER.stall, "max_queue": WORKER.max_queue, "cache_mb": CACHE_MB,
+                       "max_files": MAX_FILES, "max_documents": MAX_DOCUMENTS},
+            "you": {"user": ctx.user.name, "admin": ctx.user.admin, "allowed_folders": ctx.user.allow or "the server's",
+                    "model_calls_per_hour": ctx.user.model_per_hour or "unlimited",
+                    "calls_per_minute": ctx.user.calls_per_minute or "unlimited",
+                    "max_waiting": ctx.user.max_queued or "unlimited", "waiting_now": WORKER.depth(ctx.user.name),
+                    "jobs": JOBS.counts(ctx.user)}}
+
+
+def r_status(o):
+    if not o["llm_server"]:
+        head = f"The LLM server is NOT running at {o['url']}: start it with `llm start`. (Tools that need no model still work.)"
+    else:
+        head = f"LLM server at {o['url']}: {o['loaded_model'] or 'no model loaded'} loaded; presets: " + \
+               ", ".join(m["id"] for m in o["models"])
+    st = o["server_stats"]
+    repos = o["cached"]["repositories"]
+    you = o["you"]
+    lines = [head, f"You: {you['user']}{' (admin)' if you['admin'] else ''}; model calls/hour: {you['model_calls_per_hour']}; "
+             f"waiting now: {you['waiting_now']}; jobs: {you['jobs']}",
+             f"Model requests waiting (all users): {o['queue']}",
+             f"Cached repositories: {', '.join(repos) if isinstance(repos, list) else repos} ; "
+             f"document sets: {o['cached']['document_sets']}", f"Server up {st['uptime_s']} s; calls:"]
+    lines += [f"- {t}: {c['calls']} ({c['errors']} errors), avg {c['avg_ms']} ms, max {c['max_ms']} ms" for t, c in st["tools"].items()]
+    if o["unavailable"]:
+        lines.append("Unavailable (could not be loaded): " + "; ".join(f"{k}: {v}" for k, v in o["unavailable"].items()))
+    if not o["worker_alive"]:
+        lines.append("The model worker is not running (it restarts with the next model request).")
+    return "\n".join(lines)
+
+
+def t_sleep(ctx, seconds=1.0, fail=False, dirty=False):  # test hook (LLM_MCP_TEST=1): a model-queue job that takes time
+    if dirty:  # leave behind what a real call can: a shrunk docchat budget, recorded timings
+        dc.DOC_BUDGET, dc.SEARCH_BUDGET = 1000, 1000
+        cg.TIMINGS.append({"prompt_n": 1})
+        dc.TIMINGS.append({"prompt_n": 1})
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        ctx.progress(f"slept {time.time() - t0:.1f} s")
+        time.sleep(min(0.05, seconds))
+    if fail:
+        raise ToolError("asked to fail")
+    return {"slept": round(time.time() - t0, 2), "started": t0}
+
+
+
+# ── background jobs: durable, per user ─────────────────────────────────────────
+class JobConnection:
+    """Where a background job's progress and result go: the job table instead of a transport."""
+    version = STRUCTURED_FROM
+
+    def __init__(self, store, job_id):
+        self.store, self.job_id, self.calls, self.lock = store, job_id, {}, threading.Lock()
+
+    def send(self, msg):
+        if msg.get("method") == "notifications/progress":
+            self.store.progress(self.job_id, msg["params"].get("message", ""))
+        elif "result" in msg:
+            self.store.finish(self.job_id, msg["result"])
+
+    def finished(self, call):
+        if call.abort_reason == "cancelled":
+            self.store.set_status(self.job_id, "cancelled")
+        self.store.live.pop(self.job_id, None)
+
+
+class JobStore:
+    """SQLite (WAL) in DATA/jobs.sqlite3. Several servers may share it (stdio clients each start one): a job is
+    owned by the process that queued it, and taken over at start-up only if that process is gone."""
+    FINAL = ("done", "error", "cancelled")
+
+    def __init__(self, path):
+        self.path, self.lock, self.live, self.db = path, threading.RLock(), {}, None
+
+    def open(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            self._connect()
+        except sqlite3.DatabaseError as e:  # a corrupt file: keep it for inspection, start a fresh one
+            aside = f"{self.path}.corrupt-{int(time.time())}"
+            os.replace(self.path, aside)
+            log("the jobs database was unreadable; moved it aside and started a new one", error=str(e), moved_to=aside)
+            self._connect()
+
+    def _connect(self):
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))  # 600 before SQLite opens it: its -wal / -shm
+        os.chmod(self.path, 0o600)                                    # files copy these permissions (they hold results)
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, user TEXT, tool TEXT, args TEXT, status TEXT,
+                           pid INTEGER, created REAL, started REAL, finished REAL, progress TEXT, result TEXT, error TEXT)""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS jobs_user ON jobs (user, created)")
+        self.db.execute("SELECT count(*) FROM jobs").fetchone()  # fails here if the file is damaged
+        os.chmod(self.path, 0o600)
+
+    def q(self, sql, *args):
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def submit(self, user, tool, args, version):
+        if self.db is None:
+            return {"content": [{"type": "text", "text": "background jobs are unavailable on this server (see its log); "
+                                 "call the tool without background"}], "isError": True}
+        job_id = uuid.uuid4().hex[:16]
+        self.q("INSERT INTO jobs (id, user, tool, args, status, pid, created) VALUES (?, ?, ?, ?, 'queued', ?, ?)",
+               job_id, user.name, tool, json.dumps(args), os.getpid(), time.time())
+        refused = self.enqueue(job_id, user, tool, args)
+        if refused:
+            self.q("UPDATE jobs SET status='error', error=?, finished=? WHERE id=?", refused, time.time(), job_id)
+            return {"content": [{"type": "text", "text": refused}], "isError": True}
+        AUDIT.write(user=user.name, tool=tool, outcome="queued", job=job_id, args=Audit.summarise(args))
+        text = (f"Started in the background as job {job_id}. Get the result with job_status {{\"job_id\": \"{job_id}\"}} "
+                "(it survives a server restart).")
+        out = {"content": [{"type": "text", "text": text}], "isError": False}
+        if version >= STRUCTURED_FROM:
+            out["structuredContent"] = {"job_id": job_id, "status": "queued"}
+        return out
+
+    def enqueue(self, job_id, user, tool, args):
+        call = Call(JobConnection(self, job_id), None, tool, args, "job", user, job=job_id)
+        self.live[job_id] = call
+        refused = WORKER.submit(call)
+        if refused:
+            self.live.pop(job_id, None)
+        return refused
+
+    def progress(self, job_id, msg):
+        self.q("UPDATE jobs SET progress=?, status=CASE WHEN status='queued' THEN 'running' ELSE status END, "
+               "started=COALESCE(started, ?) WHERE id=?", str(msg)[:300], time.time(), job_id)
+
+    def finish(self, job_id, result):
+        status = "error" if result.get("isError") else "done"
+        self.q("UPDATE jobs SET status=?, result=?, finished=?, started=COALESCE(started, ?) WHERE id=? AND status!='cancelled'",
+               status, json.dumps(result, default=str), time.time(), time.time(), job_id)
+        METRICS.inc("llm_mcp_jobs_total", status=status)
+
+    def set_status(self, job_id, status):
+        self.q("UPDATE jobs SET status=?, finished=? WHERE id=?", status, time.time(), job_id)
+        if status in self.FINAL:
+            METRICS.inc("llm_mcp_jobs_total", status=status)
+
+    def row(self, job_id, user):
+        if self.db is None:
+            raise ToolError("background jobs are unavailable on this server")
+        rows = self.q("SELECT id, user, tool, args, status, created, started, finished, progress, result, error FROM jobs WHERE id=?", job_id)
+        if not rows:
+            return None
+        r = dict(zip(("id", "user", "tool", "args", "status", "created", "started", "finished", "progress", "result", "error"), rows[0]))
+        if r["user"] != user.name and not user.admin:
+            return None  # someone else's job: as if it didn't exist
+        return r
+
+    def counts(self, user):
+        if self.db is None:
+            return {}
+        return {s: n for s, n in self.q("SELECT status, count(*) FROM jobs WHERE user=? GROUP BY status", user.name)}
+
+    def list(self, user, limit=50):
+        if self.db is None:
+            raise ToolError("background jobs are unavailable on this server")
+        return self.q("SELECT id, tool, status, created, finished, progress FROM jobs WHERE user=? ORDER BY created DESC LIMIT ?",
+                      user.name, limit)
+
+    def cancel(self, job_id, user):
+        r = self.row(job_id, user)
+        if r is None:
+            raise ToolError(f"no job {job_id!r}")
+        if r["status"] in self.FINAL:
+            return r["status"]
+        call = self.live.get(job_id)
+        if call:
+            call.abort("cancelled")
+        self.set_status(job_id, "cancelled")
+        return "cancelled"
+
+    def recover(self):
+        """At start-up: take over the jobs whose server is gone (crashed, killed, rebooted) and queue them again."""
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except (OSError, TypeError):
+                return False
+        mine, n = os.getpid(), 0
+        for job_id, user_name, tool, args, status, pid in self.q(
+                "SELECT id, user, tool, args, status, pid FROM jobs WHERE status IN ('queued', 'running') ORDER BY created"):
+            if pid != mine and alive(pid):
+                continue  # another running server owns it
+            user = {"local": LOCAL, "anonymous": OPEN, "token": LEGACY}.get(user_name) or USERS.get(user_name)
+            if user is None:
+                self.q("UPDATE jobs SET status='error', error='its user no longer exists', finished=? WHERE id=?", time.time(), job_id)
+                continue
+            self.q("UPDATE jobs SET pid=?, status='queued', progress=? WHERE id=?", mine,
+                   "resumed after a restart" if status == "running" else "queued", job_id)
+            if tool not in TOOL_BY_NAME:
+                self.q("UPDATE jobs SET status='error', error='this tool no longer exists', finished=? WHERE id=?", time.time(), job_id)
+                continue
+            refused = self.enqueue(job_id, user, tool, json.loads(args))
+            if refused:
+                self.q("UPDATE jobs SET status='error', error=?, finished=? WHERE id=?", refused, time.time(), job_id)
+            else:
+                n += 1
+        if n:
+            log(f"resumed {n} background job(s) from before the restart")
+        return n
+
+    def purge(self, days=7):
+        self.q("DELETE FROM jobs WHERE status IN ('done', 'error', 'cancelled') AND finished < ?", time.time() - days * 86400)
+
+
+JOBS = JobStore(os.path.join(DATA, "jobs.sqlite3"))
+
+
+def t_job_status(ctx, job_id):
+    r = JOBS.row(job_id, ctx.user)
+    if r is None:
+        raise ToolError(f"no job {job_id!r} (job ids are per user; finished jobs are kept 7 days)")
+    out = {"job_id": r["id"], "tool": r["tool"], "status": r["status"], "progress": r["progress"],
+           "created": r["created"], "started": r["started"], "finished": r["finished"], "error": r["error"]}
+    if r["result"]:
+        res = json.loads(r["result"])
+        out["result_text"] = res["content"][0]["text"] if res.get("content") else ""
+        out["result"] = res.get("structuredContent")
+        out["is_error"] = bool(res.get("isError"))
+    return out
+
+
+def r_job_status(o):
+    head = f"Job {o['job_id']} ({o['tool']}): {o['status']}"
+    if o["status"] in ("queued", "running"):
+        return head + (f" · {o['progress']}" if o["progress"] else "") + (
+            f" · running for {time.time() - o['started']:.0f} s" if o.get("started") else "")
+    if o.get("result_text"):
+        return head + "\n\n" + o["result_text"]
+    return head + (f": {o['error']}" if o.get("error") else "")
+
+
+def t_job_list(ctx, limit=20):
+    return {"jobs": [{"job_id": j, "tool": t, "status": st, "created": c, "finished": f, "progress": p}
+                     for j, t, st, c, f, p in JOBS.list(ctx.user, limit)]}
+
+
+def r_job_list(o):
+    if not o["jobs"]:
+        return "No background jobs."
+    return "\n".join(f"- {j['job_id']}  {j['tool']:<18} {j['status']:<9} {time.strftime('%Y-%m-%d %H:%M', time.localtime(j['created']))}"
+                     + (f"  · {j['progress']}" if j["status"] in ("queued", "running") and j["progress"] else "") for j in o["jobs"])
+
+
+def t_job_cancel(ctx, job_id):
+    return {"job_id": job_id, "status": JOBS.cancel(job_id, ctx.user)}
+
+
+CITES = {"type": "array", "items": CHECK}
+TOOLS = [
+    Tool("codebase_overview", "Repository overview",
+         "Instant overview of a code repository, computed from the code (no model, ~0.1 s cached): languages, modules with "
+         "their real import dependencies, entry points, documented run/test commands, most changed files, and a Mermaid "
+         "dependency diagram. Start here to orient yourself in an unfamiliar repository.",
+         {"repo": REPO, "exclude": EXCLUDE, "include_vendored": S("boolean", "Also read vendor/, third_party/, external/.")},
+         ["repo"], t_overview, r_overview,
+         output={"root": {"type": "string"}, "files": {"type": "integer"}, "modules": {"type": "array"}, "module_edges_total": {"type": "integer"},
+                 "module_edges": {"type": "array"}, "entry_points": {"type": "array"}, "mermaid": {"type": "string"}}),
+    Tool("codebase_search", "Search code",
+         "Keyword search over a repository's code (no model; ~25 ms per query even on 27k code sections once indexed). "
+         "Understands identifiers (camelCase / snake_case are split), file paths and, when `codeguide docs` has been run, "
+         "file summaries. Returns the best functions / classes / sections with their line numbers and first lines.",
+         {"repo": REPO, "query": S("string", "Words to look for: identifiers, file names, concepts.", minLength=1, maxLength=500),
+          "limit": S("integer", "How many results (default 8).", minimum=1, maximum=50), "exclude": EXCLUDE,
+          "model": S("string", "Whose cached file summaries to search with (default coder).", maxLength=40)},
+         ["repo", "query"], t_search, r_search,
+         output={"query": {"type": "string"}, "results": {"type": "array"}, "chunks_searched": {"type": "integer"}}),
+    Tool("codebase_ask", "Ask about a codebase",
+         "Answer a question about a repository with the local model, using only its code. Every citation (file:line + quoted "
+         "line) is checked against the code, and the result says whether all of them were found. If the code doesn't answer "
+         "it, `found` is false instead of a guess. ~10-40 s.",
+         {"repo": REPO, "question": S("string", "The question, e.g. 'Where is the session token checked?'", minLength=1, maxLength=2000),
+          "model": MODEL, "exclude": EXCLUDE},
+         ["repo", "question"], t_ask, r_ask, kind="llm",
+         output={"answer": {"type": "string"}, "found": {"type": "boolean"}, "verified": {"type": "boolean"},
+                 "citations": CITES, "files_read": {"type": "array"}}),
+    Tool("codebase_explain", "Explain a file or function",
+         "Walk through one file, or one function / class / Class.method in it, step by step with the local model. Each step "
+         "quotes a line that is checked against the code; also lists which files it uses and which use it (from imports).",
+         {"repo": REPO, "file": S("string", "The file, relative to the repository (or absolute).", maxLength=1000),
+          "symbol": S("string", "Optional: a function, class or Class.method defined in the file.", maxLength=200), "model": MODEL},
+         ["repo", "file"], t_explain, r_explain, kind="llm",
+         output={"file": {"type": "string"}, "summary": {"type": "string"}, "steps": {"type": "array"},
+                 "all_steps_verified": {"type": "boolean"}}),
+    Tool("codebase_docs", "Write onboarding docs",
+         "Generate README / ARCHITECTURE / MODULES / ONBOARDING / FILES Markdown for a repository (codeguide docs). Slow the "
+         "first time (~1-2 s per file; sends progress), seconds when nothing changed (summaries are cached). Writes only to "
+         "`out` (default: ~/.local/share/llm-mcp/docs/), never into the repository unless `out` says so.",
+         {"repo": REPO, "out": S("string", "Output folder (default: under ~/.local/share/llm-mcp/docs/).", maxLength=1000),
+          "max_files": S("integer", "Summarise at most this many files, most important first (default 250).", minimum=1, maximum=5000),
+          "model": MODEL},
+         ["repo"], t_docs, r_docs, kind="llm", read_only=False,
+         output={"out": {"type": "string"}, "files": {"type": "array"}, "seconds": {"type": "number"}}),
+    Tool("explain_changes", "Explain code changes",
+         "Explain what changed in a git repository and what a reviewer should check: a branch (default: since it left "
+         "main / master), a range (`base`..`head`), or uncommitted work (staged, unstaged and untracked). Files, line counts "
+         "and the functions / classes added, removed or changed are computed from git (no model); the explanation and the "
+         "risks each cite a line of the diff, checked against it. ~15-40 s.",
+         {"repo": REPO, "base": S("string", "Compare from this ref (branch, tag, commit). Default: where the branch left "
+                                  "main, else the parent commit.", maxLength=200),
+          "head": S("string", "Compare to this ref. Default: HEAD.", maxLength=200),
+          "uncommitted": S("boolean", "Explain the work not committed yet instead (vs HEAD, or vs `base`)."), "model": MODEL},
+         ["repo"], t_changes, r_changes, kind="llm",
+         output={"summary": {"type": "string"}, "verified": {"type": "boolean"}, "files": {"type": "array"},
+                 "changes": {"type": "array"}, "risks": {"type": "array"}, "files_changed": {"type": "integer"}}),
+    Tool("documents_read", "Read document pages",
+         "Extract the text of documents (PDF incl. scanned pages via OCR, DOCX, HTML, TXT, MD), whole or by page range "
+         "('3-5', or 'name.pdf 3' with several files). No model; cached.",
+         {"paths": PATHS, "pages": S("string", "Page range, e.g. '3-5'. With several documents: 'file.pdf 3-5'.", maxLength=200),
+          "max_chars": S("integer", "Stop after this many characters (default 20000).", minimum=500, maximum=100_000)},
+         ["paths"], t_read, r_read,
+         output={"documents": {"type": "array"}, "pages": {"type": "array"}, "truncated": {"type": "boolean"}}),
+    Tool("documents_ask", "Ask about documents",
+         "Answer a question about documents with the local model, citing pages. Every quote is checked against the document "
+         "text; `found` is false when the documents don't say. Documents up to ~150k characters are read whole (follow-up "
+         "questions on the same files are fast: the server keeps them cached), bigger ones are searched.",
+         {"paths": PATHS, "question": S("string", "The question.", minLength=1, maxLength=2000), "model": MODEL},
+         ["paths", "question"], t_doc_ask, r_doc, kind="llm",
+         output={"answer": {"type": "string"}, "found": {"type": "boolean"}, "verified": {"type": "boolean"}, "citations": CITES}),
+    Tool("documents_summarize", "Summarise documents",
+         "A summary of documents in bullet points, each with a checked page citation. Big documents are summarised part by "
+         "part, then combined (sends progress).",
+         {"paths": PATHS, "model": MODEL}, ["paths"], t_doc_summary, r_doc, kind="llm",
+         output={"answer": {"type": "string"}, "verified": {"type": "boolean"}, "citations": CITES}),
+    Tool("regex_build", "Build a regex",
+         "Plain English → a regular expression, verified locally: independent test strings are written first, then the "
+         "pattern must pass them and your examples (failures go back to the model). Python `re` / PCRE syntax.",
+         {"description": S("string", "What to match, e.g. 'an ISO date like 2026-10-26'.", minLength=1, maxLength=1000),
+          "match": S("array", "Strings that must match.", items={"type": "string", "maxLength": 300}, maxItems=30),
+          "no_match": S("array", "Strings that must not match.", items={"type": "string", "maxLength": 300}, maxItems=30),
+          "model": MODEL},
+         ["description"], t_regex, r_regex, kind="llm",
+         output={"pattern": {"type": "string"}, "verified": {"type": "boolean"}, "tests": {"type": "array"}}),
+    Tool("sql_build", "Build a SQL query",
+         "Plain English → SQL, verified: the query is compiled and run with SQLite (on your database read-only, or on "
+         "generated sample data) and cross-checked against a second query written a different way. With `run`, returns the "
+         "rows of a verified read-only query on `db`.",
+         {"question": S("string", "What to query, e.g. 'top 5 customers by total spend'.", minLength=1, maxLength=2000),
+          "db": S("string", "A SQLite database file (schema read from it; never written).", maxLength=1000),
+          "schema": S("string", "Instead of db: CREATE TABLE statements.", maxLength=50_000),
+          "run": S("boolean", "Run the verified query on db and return rows."),
+          "limit": S("integer", "Rows to return with run (default 20).", minimum=1, maximum=1000),
+          "dialect": S("string", "sqlite (verified) or postgres / mysql (written, not run).", enum=["sqlite", "postgres", "mysql"]),
+          "model": MODEL},
+         ["question"], t_sql, r_sql, kind="llm",
+         output={"sql": {"type": "string"}, "verified": {"type": "boolean"}, "checks": {"type": "array"}}),
+    Tool("commit_message", "Write a commit message",
+         "A Conventional Commits message for the changes staged in a git repository (git-ai-commit). Only writes the "
+         "message; never commits.",
+         {"repo": REPO, "body": S("boolean", "Also write a short bullet-point body."),
+          "hint": S("string", "Context the diff can't show (why the change was made).", maxLength=500), "model": MODEL},
+         ["repo"], t_commit, r_commit, kind="llm",
+         output={"message": {"type": "string"}, "subject": {"type": "string"}, "conventional": {"type": "boolean"}}),
+    Tool("job_status", "Background job status",
+         "The state of a background job (started with background: true on a model tool): queued, running (with its latest "
+         "progress), done (with the full result), error or cancelled. Only your own jobs.",
+         {"job_id": S("string", "The id returned when the job was started.", minLength=1, maxLength=64)}, ["job_id"],
+         t_job_status, r_job_status, output={"job_id": {"type": "string"}, "status": {"type": "string"}}),
+    Tool("job_list", "List background jobs", "Your most recent background jobs, newest first, with their status.",
+         {"limit": S("integer", "How many (default 20).", minimum=1, maximum=200)}, [], t_job_list, r_job_list,
+         output={"jobs": {"type": "array"}}),
+    Tool("job_cancel", "Cancel a background job", "Cancel one of your background jobs, queued or running.",
+         {"job_id": S("string", "The job's id.", minLength=1, maxLength=64)}, ["job_id"], t_job_cancel,
+         lambda o: f"Job {o['job_id']}: {o['status']}", output={"job_id": {"type": "string"}, "status": {"type": "string"}}),
+    Tool("llm_status", "Local LLM status",
+         "Whether the local LLM server is running, which model is loaded, how many model requests are waiting, what this "
+         "server has cached, and per-tool call statistics.",
+         {}, [], t_status, r_status,
+         output={"llm_server": {"type": "boolean"}, "loaded_model": {"type": ["string", "null"]}, "queue": {"type": "integer"}}),
+]
+if TEST_TOOLS:
+    TOOLS.append(Tool("debug_sleep", "Sleep (test)", "Test hook: occupies the model queue for `seconds`.",
+                      {"seconds": S("number", "", minimum=0, maximum=60), "fail": S("boolean", ""), "dirty": S("boolean", "")},
+                      [], t_sleep, lambda o: f"slept {o['slept']} s", kind="llm"))
+    TOOLS.append(Tool("debug_state", "Engine state (test)", "Test hook: what the imported tools have accumulated.", {}, [],
+                      lambda ctx: {"cg_timings": len(cg.TIMINGS), "dc_timings": len(dc.TIMINGS), "doc_budget": dc.DOC_BUDGET,
+                                   "search_budget": dc.SEARCH_BUDGET, "defaults": list(DC_BUDGETS)},
+                      lambda o: json.dumps(o), kind="llm"))
+TOOL_BY_NAME = {t.name: t for t in TOOLS}
+
+
+# ── argument checks (the subset of JSON Schema the tools use) ──────────────────
+def check_args(schema, value, where="arguments"):
+    t = schema.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool, "number": (int, float), "integer": int}
+    if t and t in types and (not isinstance(value, types[t]) or (t in ("integer", "number") and isinstance(value, bool))):
+        if not (t == "number" and isinstance(value, int) and not isinstance(value, bool)):
+            return f"{where} must be {'an' if t[0] in 'aeiou' else 'a'} {t}"
+    if t == "object":
+        props = schema.get("properties", {})
+        for k in schema.get("required", []):
+            if k not in value:
+                return f"missing required argument `{k}`"
+        if schema.get("additionalProperties") is False:
+            extra = sorted(set(value) - set(props))
+            if extra:
+                return f"unknown argument(s): {', '.join(extra)} (allowed: {', '.join(props) or 'none'})"
+        for k, v in value.items():
+            if k in props:
+                err = check_args(props[k], v, f"`{k}`")
+                if err:
+                    return err
+    elif t == "array":
+        if len(value) < schema.get("minItems", 0):
+            return f"{where} needs at least {schema['minItems']} item(s)"
+        if len(value) > schema.get("maxItems", 1e9):
+            return f"{where} allows at most {schema['maxItems']} items"
+        for i, v in enumerate(value):
+            err = check_args(schema.get("items", {}), v, f"{where}[{i}]")
+            if err:
+                return err
+    elif t == "string":
+        if len(value) < schema.get("minLength", 0):
+            return f"{where} is empty"
+        if len(value) > schema.get("maxLength", 1e9):
+            return f"{where} is longer than {schema['maxLength']} characters"
+        if "enum" in schema and value not in schema["enum"]:
+            return f"{where} must be one of {', '.join(schema['enum'])}"
+    elif t in ("integer", "number"):
+        if value < schema.get("minimum", -1e18) or value > schema.get("maximum", 1e18):
+            return f"{where} must be between {schema.get('minimum')} and {schema.get('maximum')}"
+    return None
+
+
+# ── running calls: local tools in parallel, model tools one at a time ─────────
+class Call:
+    def __init__(self, conn, req_id, tool, args, token, user=None, job=None):
+        self.conn, self.id, self.tool, self.args, self.token = conn, req_id, tool, args, token
+        self.user, self.job, self.rid = user or LOCAL, job, uuid.uuid4().hex[:12]
+        self.progress_n, self.t0, self.started, self.active = 0, time.time(), None, time.time()
+        self.abort_reason, self.lock, self.socks, self.procs = None, threading.Lock(), [], []
+
+    @property
+    def cancelled(self):
+        return self.abort_reason is not None
+
+    def check(self):
+        if self.abort_reason:
+            raise Cancelled()
+
+    def progress(self, msg="", *_):
+        self.active = time.time()  # progress = the call is alive (the stall watchdog reads this)
+        self.check()
+        if self.token is not None and msg:
+            self.progress_n += 1
+            self.conn.send({"jsonrpc": "2.0", "method": "notifications/progress",
+                            "params": {"progressToken": self.token, "progress": self.progress_n, "message": str(msg)[:300]}})
+
+    def track(self, thing):
+        """A socket (model request) or subprocess of this call, to cut off if the call is aborted."""
+        with self.lock:
+            (self.procs if isinstance(thing, subprocess.Popen) else self.socks).append(thing)
+            aborted = self.abort_reason is not None
+        if aborted:
+            self._cut(thing)
+
+    def abort(self, reason):
+        """Cancel ("cancelled": no response, per the spec) or give up ("stalled": an error result). Cuts off the model
+        request in flight, so the tool fails at once instead of waiting for the reply."""
+        with self.lock:
+            if self.abort_reason:
+                return
+            self.abort_reason = reason
+            things = self.socks + self.procs
+        for t in things:
+            self._cut(t)
+
+    @staticmethod
+    def _cut(thing):
+        try:
+            if isinstance(thing, subprocess.Popen):
+                thing.kill()
+            else:
+                thing.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+class Worker:
+    """One thread for model work (llama-server has one slot). Waiting calls are kept per user and served
+    round-robin, so one user's burst can't make everyone else wait behind it. Bounded in total and per user, so a
+    flood is refused, not buffered forever; a watchdog aborts a call that stops making progress."""
+
+    def __init__(self, max_queue=64, stall=STALL_TIMEOUT):
+        self.max_queue, self.stall, self.running = max_queue, stall, None
+        self.queues, self.turn = {}, deque()  # user name → deque of calls; users with waiting calls, in turn order
+        self.cond = threading.Condition()
+        self.thread = None
+        self.ensure_running()
+        threading.Thread(target=self.watch, name="llm-watchdog", daemon=True).start()
+
+    def ensure_running(self):
+        with self.cond:
+            if self.thread is None or not self.thread.is_alive():
+                if self.thread is not None:
+                    log("model worker had stopped; started a new one")
+                self.thread = threading.Thread(target=self.run, name="llm-worker", daemon=True)
+                self.thread.start()
+
+    def depth(self, user=None):
+        with self.cond:
+            if user is not None:
+                return len(self.queues.get(user, ()))
+            return sum(len(q) for q in self.queues.values())
+
+    def submit(self, call):
+        """None if queued, else why not (the caller turns it into an error result)."""
+        self.ensure_running()
+        with self.cond:
+            total = sum(len(q) for q in self.queues.values())
+            mine = len(self.queues.get(call.user.name, ()))
+            if total >= self.max_queue:
+                return f"busy: {self.max_queue} model requests are already waiting; try again later"
+            if call.user.max_queued and mine >= call.user.max_queued:
+                return f"busy: you already have {mine} model requests waiting (limit {call.user.max_queued}); wait for them"
+            ahead = total + (1 if self.running is not None else 0)
+            q = self.queues.setdefault(call.user.name, deque())
+            if not q:
+                self.turn.append(call.user.name)
+            q.append(call)
+            STATS.max_queue = max(STATS.max_queue, total + 1)
+            self.cond.notify()
+        if ahead:
+            try:
+                call.progress(f"waiting for {ahead} earlier model request(s)…")
+            except Cancelled:
+                pass
+        return None
+
+    def next_call(self):
+        with self.cond:
+            while not self.turn:
+                self.cond.wait()
+            name = self.turn.popleft()
+            q = self.queues[name]
+            call = q.popleft()
+            if q:
+                self.turn.append(name)  # this user's next call waits for everyone else's turn
+            else:
+                del self.queues[name]
+            self.running = call
+            return call
+
+    def watch(self):
+        while True:
+            time.sleep(0.25)
+            call = self.running
+            if call is not None and call.started and self.stall and time.time() - call.active > self.stall:
+                log(f"{call.tool}: no progress for {self.stall} s; aborting it", request=call.rid, user=call.user.name)
+                call.abort("stalled")
+
+    def run(self):
+        while True:
+            call = self.next_call()
+            try:
+                if call.cancelled:  # cancelled while waiting: never started
+                    log(f"{call.tool} cancelled before it started", request=call.rid, user=call.user.name)
+                    finish_unstarted(call)
+                    continue
+                if cg:
+                    cg.PROGRESS = call.progress
+                if dc:
+                    dc.PROGRESS = call.progress
+                call.started = call.active = time.time()
+                _CURRENT.call = call
+                execute(call)
+            except BaseException as e:  # the worker must outlive anything a tool does
+                log(f"model worker: {type(e).__name__}: {e}")
+            finally:
+                self.running, _CURRENT.call = None, None
+                try:
+                    reset_engines()
+                except Exception as e:
+                    log(f"reset after {call.tool}: {e}")
+
+
+def finish_unstarted(call):
+    AUDIT.write(request=call.rid, user=call.user.name, tool=call.tool, outcome="cancelled", ms=0, args=Audit.summarise(call.args),
+                **({"job": call.job} if call.job else {}))
+    METRICS.inc("llm_mcp_calls_total", tool=call.tool, user=call.user.name, outcome="cancelled")
+    call.conn.finished(call)
+
+
+WORKER = None
+POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="local")
+
+
+def execute(call):
+    tool = TOOL_BY_NAME[call.tool]
+    error, data, outcome = True, None, "error"
+    _CTX.user = call.user  # Paths.resolve checks this user's folders
+    try:
+        data = tool.fn(call, **call.args)
+        call.check()
+        text, error = clip(tool.render(data)), False
+        result = {"content": [{"type": "text", "text": text}], "isError": False}
+        if call.conn.version >= STRUCTURED_FROM:
+            result["structuredContent"] = json.loads(json.dumps(data, default=str))
+    except BaseException as e:
+        if call.abort_reason == "cancelled":  # whatever the tool raised on its way out: it was cancelled
+            ms = (time.time() - call.t0) * 1000
+            log(f"{call.tool} cancelled after {ms / 1000:.1f} s", request=call.rid, user=call.user.name)
+            STATS.record(call.tool, ms, True)
+            AUDIT.write(request=call.rid, user=call.user.name, tool=call.tool, outcome="cancelled", ms=round(ms),
+                        args=Audit.summarise(call.args), **({"job": call.job} if call.job else {}))
+            METRICS.inc("llm_mcp_calls_total", tool=call.tool, user=call.user.name, outcome="cancelled")
+            METRICS.observe(call.tool, ms / 1000)
+            _CTX.user = None
+            call.conn.finished(call)
+            return
+        outcome = call.abort_reason or ("refused" if isinstance(e, ToolError) else "error")
+        if call.abort_reason == "shutdown":
+            msg = f"{call.tool} was stopped: the server is shutting down. Try again when it is back."
+        elif call.abort_reason == "stalled":
+            msg = (f"{call.tool} was stopped: no progress for {WORKER.stall} s (the LLM server may be stuck or overloaded; "
+                   f"check `llm status`). The next request runs normally.")
+        elif isinstance(e, ToolError):
+            msg = str(e)
+        elif isinstance(e, SystemExit):  # a tool's own one-line error
+            msg = tool_msg(e)
+        else:  # never kill the server for one call
+            log(f"{call.tool} crashed: {type(e).__name__}: {e}")
+            msg = f"internal error in {call.tool}: {type(e).__name__}: {e}"
+        result = {"content": [{"type": "text", "text": msg}], "isError": True}
+    _CTX.user = None
+    ms = (time.time() - call.t0) * 1000
+    if not error:
+        outcome = "ok"
+    STATS.record(call.tool, ms, error)
+    verified = data.get("verified") if isinstance(data, dict) and isinstance(data.get("verified"), bool) else None
+    log(f"{call.tool} {outcome} in {ms:.0f} ms", request=call.rid, user=call.user.name)
+    AUDIT.write(request=call.rid, user=call.user.name, tool=call.tool, outcome=outcome, ms=round(ms), args=Audit.summarise(call.args),
+                **({"verified": verified} if verified is not None else {}), **({"job": call.job} if call.job else {}),
+                **({"error": result["content"][0]["text"][:300]} if error else {}))
+    METRICS.inc("llm_mcp_calls_total", tool=call.tool, user=call.user.name, outcome=outcome)
+    METRICS.observe(call.tool, ms / 1000)
+    if verified is not None:
+        METRICS.inc("llm_mcp_verification_total", tool=call.tool, result="verified" if verified else "unverified")
+    result["_meta"] = {"llm-mcp/request-id": call.rid}  # quote it when reporting a problem: it's in the log and audit
+    call.conn.send({"jsonrpc": "2.0", "id": call.id, "result": result})
+    call.conn.finished(call)
+    if tool.kind == "llm" or tool.name in ("codebase_overview", "codebase_search", "documents_read"):
+        try:
+            CACHE.enforce_budget()
+        except Exception as e:
+            log(f"cache budget: {e}")
+
+
+# ── the protocol ──────────────────────────────────────────────────────────────
+def error(req_id, code, message, data=None):
+    e = {"code": code, "message": message}
+    if data is not None:
+        e["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": e}
+
+
+class Connection:
+    """One client session (stdio, or one Mcp-Session-Id over HTTP). `send` delivers outgoing messages."""
+
+    def __init__(self, send, user=None):
+        self.send_fn, self.version, self.initialized, self.client = send, PROTOCOL_VERSIONS[0], False, {}
+        self.user = user or LOCAL
+        self.calls, self.lock = {}, threading.Lock()
+
+    def send(self, msg):
+        self.send_fn(msg)
+
+    def finished(self, call):
+        with self.lock:
+            self.calls.pop(call.id, None)
+        with ACTIVE_LOCK:
+            ACTIVE.discard(call)
+        if call.cancelled:
+            self.send({"_done": call.id})  # internal: lets an HTTP stream close; stdio ignores it
+
+    def handle(self, msg):
+        """Process one incoming JSON-RPC message; replies go through send()."""
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            self.send(error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request: not a JSON-RPC 2.0 message"))
+            return
+        method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+        is_request = "id" in msg and method is not None
+        if method is None:  # a response to something we never asked: ignore
+            return
+        if is_request and (req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+            self.send(error(None, -32600, "invalid request: the id must be a string or an integer (MCP)"))
+            return
+        if not isinstance(method, str) or not isinstance(params, dict):
+            if is_request:
+                self.send(error(req_id, -32600, "invalid request"))
+            return
+        if not is_request:
+            self.notification(method, params)
+            return
+        try:
+            if method == "initialize":
+                want = params.get("protocolVersion")
+                self.version = want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+                self.client = params.get("clientInfo") or {}
+                self.send({"jsonrpc": "2.0", "id": req_id, "result": {
+                    "protocolVersion": self.version, "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "llm-mcp", "title": "Local LLM tools", "version": VERSION},
+                    "instructions": "Tools backed by the local LLM (llama-server) of this machine. Answers carry their "
+                                    "verification: citations are checked against the code or document, regexes against tests, "
+                                    "SQL by running it. Model tools run one at a time; codebase_overview, codebase_search and "
+                                    "documents_read need no model and are fast. Paths are on this machine."}})
+                log(f"client {self.client.get('name', '?')} {self.client.get('version', '')} · protocol {self.version}")
+            elif method == "ping":
+                self.send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                self.send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [t.describe(self.version) for t in TOOLS]}})
+            elif method == "tools/call":
+                self.tool_call(req_id, params)
+            elif method in ("resources/list", "resources/templates/list", "prompts/list"):
+                key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}[method]
+                self.send({"jsonrpc": "2.0", "id": req_id, "result": {key: []}})
+            else:
+                self.send(error(req_id, -32601, f"method not found: {method}"))
+        except Exception as e:  # a bug in handling must not kill the connection
+            log(f"{method} failed: {type(e).__name__}: {e}")
+            self.send(error(req_id, -32603, f"internal error: {e}"))
+
+    def notification(self, method, params):
+        if method == "notifications/initialized":
+            self.initialized = True
+        elif method == "notifications/cancelled":
+            with self.lock:
+                call = self.calls.get(params.get("requestId"))
+            if call:
+                call.abort("cancelled")
+                log(f"cancel requested for {call.tool} ({params.get('reason') or 'no reason given'})")
+
+    def tool_call(self, req_id, params):
+        name, args = params.get("name"), params.get("arguments")
+        args = {} if args is None else args
+        if not isinstance(name, str):
+            self.send(error(req_id, -32602, "invalid params: `name` must be a string (the tool's name)"))
+            return
+        tool = TOOL_BY_NAME.get(name)
+        if tool is None:
+            self.send(error(req_id, -32602, f"unknown tool: {name!r}", {"tools": list(TOOL_BY_NAME)}))
+            return
+        problem = check_args(tool.input_schema, args)
+        if problem:  # a tool error, not a protocol error: the model can read it and fix its call
+            STATS.record(name, 0, True)
+            self.send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "content": [{"type": "text", "text": f"invalid arguments for {name}: {problem}"}], "isError": True}})
+            return
+        if tool.engine and tool.engine in ENGINE_ERRORS:
+            STATS.record(name, 0, True)
+            self.send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text":
+                       f"{name} is unavailable: {tool.engine} could not be loaded ({ENGINE_ERRORS[tool.engine]}). "
+                       "The other tools still work."}], "isError": True}})
+            return
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        token = meta.get("progressToken")
+        if isinstance(token, bool) or not isinstance(token, (str, int)):
+            token = None  # a malformed token: just no progress, rather than notifications the client can't match
+        limited = RATES.check(self.user, tool.kind == "llm")
+        if limited:
+            METRICS.inc("llm_mcp_rate_limited_total", user=self.user.name)
+            AUDIT.write(user=self.user.name, tool=name, outcome="rate-limited", args=Audit.summarise(args))
+            self.send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": limited}], "isError": True}})
+            return
+        if tool.kind == "llm" and args.get("background"):
+            return self.send({"jsonrpc": "2.0", "id": req_id, "result": JOBS.submit(self.user, name,
+                              {k: v for k, v in args.items() if k != "background"}, self.version)})
+        args = {k: v for k, v in args.items() if k != "background"}
+        call = Call(self, req_id, name, args, token, self.user)
+        with self.lock:
+            if req_id in self.calls:
+                self.send(error(req_id, -32600, f"request id {req_id!r} is already in use"))
+                return
+            self.calls[req_id] = call
+        with ACTIVE_LOCK:
+            ACTIVE.add(call)
+        if tool.kind == "llm":
+            refused = WORKER.submit(call)
+            if refused:
+                with self.lock:
+                    self.calls.pop(req_id, None)
+                with ACTIVE_LOCK:
+                    ACTIVE.discard(call)
+                METRICS.inc("llm_mcp_calls_total", tool=name, user=self.user.name, outcome="busy")
+                AUDIT.write(request=call.rid, user=self.user.name, tool=name, outcome="busy", args=Audit.summarise(args))
+                self.send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": refused}], "isError": True}})
+        else:
+            POOL.submit(execute, call)
+
+
+# ── transports ────────────────────────────────────────────────────────────────
+def serve_stdio():
+    lock = threading.Lock()
+
+    def send(msg):
+        if "_done" in msg:
+            return
+        data = (json.dumps(msg, ensure_ascii=False, separators=(",", ":"), default=str) + "\n").encode()
+        with lock:
+            try:
+                REAL_STDOUT.write(data)
+                REAL_STDOUT.flush()
+            except (BrokenPipeError, ValueError):
+                os._exit(0)
+    conn = Connection(send)
+    log(f"ready on stdio ({len(TOOLS)} tools; LLM server {LLM_URL})")
+    stdin = sys.stdin.buffer
+    while True:
+        raw = stdin.readline(MAX_MESSAGE + 1)
+        if not raw:
+            break
+        if len(raw) > MAX_MESSAGE and not raw.endswith(b"\n"):  # too big: skip the rest of it, keep serving
+            while True:
+                more = stdin.readline(MAX_MESSAGE)
+                if not more or more.endswith(b"\n"):
+                    break
+            send(error(None, -32600, f"message too large (more than {MAX_MESSAGE // 2 ** 20} MB)"))
+            continue
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except (ValueError, RecursionError) as e:  # RecursionError: e.g. 100,000 nested brackets
+            send(error(None, -32700, f"parse error: {str(e)[:200] or type(e).__name__}"))
+            continue
+        if msg == []:
+            send(error(None, -32600, "invalid request: an empty batch"))
+            continue
+        for m in (msg if isinstance(msg, list) else [msg]):  # batches (2025-03-26) are accepted too
+            try:
+                conn.handle(m)
+            except Exception as e:  # one bad message must never end the session
+                log(f"message failed: {type(e).__name__}: {e}")
+                send(error(None, -32603, f"internal error: {type(e).__name__}"))
+    log("stdin closed; exiting")
+
+
+class HTTPSession:
+    def __init__(self, user):
+        self.lock, self.user = threading.Lock(), user
+        self.routes = {}  # request id → queue of outgoing messages for the HTTP response carrying it
+        self.conn = Connection(self.route, user)
+        self.seen = time.time()
+
+    def route(self, msg):
+        key = msg.get("id", msg.get("_done"))
+        if key is None and msg.get("method") == "notifications/progress":
+            with self.lock:  # progress goes to the stream of the call that owns the token
+                for call in self.conn.calls.values():
+                    if call.token == msg["params"]["progressToken"]:
+                        key = call.id
+                        break
+        with self.lock:
+            q = self.routes.get(key)
+        if q is not None:
+            q.put(msg)
+
+
+class HTTPHandler(BaseHTTPRequestHandler):
+    server_version = f"llm-mcp/{VERSION}"
+    protocol_version = "HTTP/1.1"
+    sessions, token, lock = {}, None, threading.Lock()
+    timeout = float(os.environ.get("LLM_MCP_HTTP_TIMEOUT", 60))  # idle or stuck clients don't hold threads forever
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, body=None, headers=()):
+        data = json.dumps(body).encode() if body is not None else b""
+        self.send_response(code)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def setup(self):
+        super().setup()  # sets the socket timeout, so a slow TLS handshake is bounded too
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.connection.do_handshake()  # here, in this connection's thread: a slow client can't stall the others
+
+    def auth_user(self):
+        """Who is calling: a per-user key, the single --token, or nobody configured (loopback only)."""
+        hdr = self.headers.get("Authorization", "")
+        key = hdr[7:].strip() if hdr.startswith("Bearer ") else ""
+        if self.token and key and secrets.compare_digest(key, self.token):
+            return LEGACY
+        user = USERS.authenticate(key) if key else None
+        if user:
+            return user
+        if not self.token and not USERS.active:
+            return OPEN
+        return None
+
+    def allowed(self, path="/mcp"):
+        origin = self.headers.get("Origin")
+        if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin):
+            self.reply(403, error(None, -32000, "forbidden origin"))
+            return False
+        self.user = self.auth_user()
+        if self.user is None:
+            METRICS.inc("llm_mcp_auth_failures_total")
+            AUDIT.write(outcome="auth-failed", remote=self.client_address[0], path=self.path.split("?")[0][:100])
+            self.reply(401, error(None, -32000, "missing or wrong API key"), [("WWW-Authenticate", 'Bearer realm="llm-mcp"')])
+            return False
+        if self.path.split("?")[0] != path:
+            self.reply(404, error(None, -32000, "the MCP endpoint is /mcp"))
+            return False
+        return True
+
+    def do_GET(self):  # no server-initiated stream: everything arrives on the POST responses
+        route = self.path.split("?")[0]
+        if route == "/health":  # for systemd, Docker and monitoring; reveals no data
+            h = health()
+            return self.reply(200 if h["status"] == "ok" else 503, h)
+        if route == "/metrics":  # who uses what: admins only (anyone on loopback when no keys are configured)
+            if not self.allowed("/metrics"):
+                return
+            if not self.user.admin:
+                return self.reply(403, error(None, -32000, "metrics are for admin keys"))
+            body = metrics_text().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.allowed():
+            self.reply(405, None, [("Allow", "POST, DELETE")])
+
+    def do_DELETE(self):
+        if not self.allowed():
+            return
+        sid = self.headers.get("Mcp-Session-Id")
+        with self.lock:
+            s = self.sessions.get(sid)
+            if s is not None and s.user.name != self.user.name:
+                return self.reply(403, error(None, -32000, "this session belongs to another user"))
+            s = self.sessions.pop(sid, None)
+        if s:
+            for call in list(s.conn.calls.values()):
+                call.cancelled = True
+        self.reply(200 if s else 404)
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        if DRAINING.is_set():
+            self.close_connection = True
+            return self.reply(503, error(None, -32000, "the server is shutting down; try again shortly"), [("Retry-After", "5")])
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.reply(400, error(None, -32600, "invalid Content-Length"))
+        if n < 0:
+            return self.reply(400, error(None, -32600, "invalid Content-Length"))
+        if n > 4_000_000:
+            return self.reply(413, error(None, -32600, "request too large"))
+        try:
+            body = json.loads(self.rfile.read(n) or b"null")
+        except (ValueError, RecursionError) as e:
+            return self.reply(400, error(None, -32700, f"parse error: {str(e)[:200] or type(e).__name__}"))
+        except OSError:  # the client stopped sending (timeout) or went away
+            self.close_connection = True
+            return
+        msgs = body if isinstance(body, list) else [body]
+        if not msgs or not all(isinstance(m, dict) for m in msgs):
+            return self.reply(400, error(None, -32600, "invalid request"))
+        sid, headers = self.headers.get("Mcp-Session-Id"), []
+        if any(m.get("method") == "initialize" for m in msgs):
+            s, sid = HTTPSession(self.user), uuid.uuid4().hex
+            with self.lock:
+                if len(self.sessions) >= MAX_SESSIONS:
+                    for old in sorted(self.sessions, key=lambda k: self.sessions[k].seen)[:len(self.sessions) - MAX_SESSIONS + 1]:
+                        idle = self.sessions[old]
+                        if idle.conn.calls:
+                            return self.reply(503, error(None, -32000, f"too many sessions ({MAX_SESSIONS}); try again later"))
+                        self.sessions.pop(old)  # the least recently used idle session makes room
+                self.sessions[sid] = s
+                for old in [k for k, v in self.sessions.items() if time.time() - v.seen > 3600]:
+                    self.sessions.pop(old, None)  # forget sessions idle for an hour
+            headers.append(("Mcp-Session-Id", sid))
+        else:
+            if not sid:
+                return self.reply(400, error(None, -32000, "missing Mcp-Session-Id header (initialize first)"))
+            with self.lock:
+                s = self.sessions.get(sid)
+            if s is None:
+                return self.reply(404, error(None, -32001, "unknown or expired session: initialize again"))
+            if s.user.name != self.user.name:  # a session id is not a credential: it stays with the key that opened it
+                return self.reply(403, error(None, -32000, "this session belongs to another user"))
+        s.seen = time.time()
+        requests = [m for m in msgs if "id" in m and m.get("method")]
+        q = queue.Queue()
+        with s.lock:
+            for m in requests:
+                s.routes[m["id"]] = q
+        for m in msgs:
+            s.conn.handle(m)
+        if not requests:
+            return self.reply(202, None, headers)
+        pending = {m["id"] for m in requests}
+        streaming = any(m.get("method") == "tools/call" for m in requests)
+        try:
+            if not streaming:
+                out = []
+                while pending:
+                    msg = q.get()
+                    if msg.get("id") in pending:
+                        pending.discard(msg["id"])
+                        out.append(msg)
+                return self.reply(200, out if isinstance(body, list) else out[0], headers)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while pending:
+                try:
+                    msg = q.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                if "_done" in msg:
+                    pending.discard(msg["_done"])
+                    continue
+                self.wfile.write(f"event: message\ndata: {json.dumps(msg, default=str)}\n\n".encode())
+                self.wfile.flush()
+                if "method" not in msg:
+                    pending.discard(msg.get("id"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client went away; a disconnect is not a cancellation (spec), the call finishes
+        finally:
+            with s.lock:
+                for m in requests:
+                    s.routes.pop(m["id"], None)
+
+
+_HEALTH = {"t": 0, "llm": False}
+
+
+def health():
+    if time.time() - _HEALTH["t"] > 5:  # don't ask llama-server on every probe
+        _HEALTH["t"], _HEALTH["llm"] = time.time(), server_models()["server"]
+    worker = bool(WORKER and WORKER.thread and WORKER.thread.is_alive())
+    with ACTIVE_LOCK:
+        active = len(ACTIVE)
+    return {"status": "draining" if DRAINING.is_set() else "ok" if worker else "worker-down", "version": VERSION,
+            "uptime_s": round(time.time() - STATS.started), "llm_server": _HEALTH["llm"], "worker_alive": worker,
+            "model_queue": WORKER.depth() if WORKER else 0, "active_calls": active, "unavailable": sorted(ENGINE_ERRORS),
+            "users": len(USERS.users) if USERS else 0, "users_file_error": USERS.error if USERS else None,
+            "tools": {k: v["sha256"] for k, v in FINGERPRINTS.items()}}
+
+
+def drain_and_exit(grace):
+    """SIGTERM over HTTP: refuse new calls, let running ones finish for up to `grace` seconds, stop the rest with
+    an error result (so clients aren't left waiting), then exit. A second signal exits at once."""
+    if DRAINING.is_set():
+        os._exit(0)
+    DRAINING.set()
+
+    def run():
+        with ACTIVE_LOCK:
+            n = len(ACTIVE)
+        log(f"shutting down: {n} call(s) running, waiting up to {grace:.0f} s")
+        end = time.time() + grace
+        while time.time() < end:
+            with ACTIVE_LOCK:
+                if not ACTIVE:
+                    break
+            time.sleep(0.1)
+        with ACTIVE_LOCK:
+            left = list(ACTIVE)
+        for call in left:
+            call.abort("shutdown")
+        if left:
+            log(f"stopped {len(left)} call(s) still running after {grace:.0f} s")
+            end = time.time() + 3
+            while time.time() < end:
+                with ACTIVE_LOCK:
+                    if not ACTIVE:
+                        break
+                time.sleep(0.1)
+            time.sleep(0.2)  # let the last responses reach their streams
+        log("stopped")
+        os._exit(0)
+    threading.Thread(target=run, daemon=True).start()
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default backlog (5) makes bursts of clients wait or fail
+    daemon_threads = True
+    tls = None
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        if self.tls:  # the handshake happens later, in the connection's own thread (HTTPHandler.setup)
+            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if isinstance(e, (ssl.SSLError, ConnectionError, TimeoutError, OSError)):
+            return  # a client that speaks plain HTTP to the TLS port, gives up, or times out: not worth a traceback
+        log(f"request from {client_address[0]} failed: {type(e).__name__}: {e}")
+
+
+def metrics_text():
+    st = health()
+    gauges = {"llm_mcp_up": ("1 while the server runs", 1, {}),
+              "llm_mcp_build_info": ("Version", 1, {"version": VERSION}),
+              "llm_mcp_uptime_seconds": ("Seconds since start", st["uptime_s"], {}),
+              "llm_mcp_llm_server_up": ("llama-server answers", int(st["llm_server"]), {}),
+              "llm_mcp_model_queue": ("Model requests waiting", st["model_queue"], {}),
+              "llm_mcp_active_calls": ("Calls in progress", st["active_calls"], {}),
+              "llm_mcp_cache_estimated_megabytes": ("Estimated cache memory", round(CACHE.estimate_mb(), 1), {}),
+              "llm_mcp_users": ("Users with keys", len(USERS.users), {})}
+    with STATS.lock:
+        for event, n in STATS.cache.items():
+            METRICS.counters[("llm_mcp_cache_events_total", (("event", event),))] = n
+    return METRICS.render(gauges)
+
+
+def serve_http(port, token=None, host="127.0.0.1", tls=None):
+    HTTPHandler.token = token
+    srv = Server((host, port), HTTPHandler)
+    srv.tls = tls
+    srv.daemon_threads = True
+    log(f"ready on {'https' if tls else 'http'}://{host}:{srv.server_address[1]}/mcp ({len(TOOLS)} tools; LLM server {LLM_URL})")
+    return srv
+
+
+def users_main(argv):
+    """llm-mcp users add | list | rotate | remove | set: API keys for HTTP clients, one per person."""
+    ap = argparse.ArgumentParser(prog="llm-mcp users", description=f"Manage API keys. Stored as SHA-256 hashes in {USERS_FILE} "
+                                 "(LLM_MCP_USERS); a running server picks up changes within 2 s.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def limits(p):
+        p.add_argument("--allow", action="append", metavar="DIR", help="folders this user may read (repeatable; default: the server's)")
+        p.add_argument("--model-per-hour", type=int, help=f"model calls per hour (default {DEFAULT_MODEL_PER_HOUR}; 0 = unlimited)")
+        p.add_argument("--calls-per-minute", type=int, help=f"calls of any kind per minute (default {DEFAULT_CALLS_PER_MINUTE}; 0 = unlimited)")
+        p.add_argument("--max-queued", type=int, help=f"model calls that may wait at once (default {DEFAULT_USER_QUEUE}; 0 = unlimited)")
+    a = sub.add_parser("add", help="add a user and print their key (shown once)")
+    a.add_argument("name")
+    a.add_argument("--admin", action="store_true", help="may read /metrics and see every user's jobs and cached paths")
+    limits(a)
+    sub.add_parser("list", help="users and their limits (never the keys)")
+    sub.add_parser("remove", help="remove a user (their key stops working at once)").add_argument("name")
+    sub.add_parser("rotate", help="give a user a new key (the old one stops working)").add_argument("name")
+    st = sub.add_parser("set", help="change a user's folders, limits, admin or enabled flag")
+    st.add_argument("name")
+    st.add_argument("--admin", choices=["yes", "no"])
+    st.add_argument("--enabled", choices=["yes", "no"])
+    st.add_argument("--clear-allow", action="store_true", help="back to the server's folders")
+    limits(st)
+    a = ap.parse_args(argv)
+
+    def folders(dirs):
+        out = []
+        for d in dirs or []:
+            full = os.path.realpath(os.path.expanduser(d))
+            if not os.path.isdir(full):
+                sys.exit(f"llm-mcp users: --allow: not a folder: {full}")
+            out.append(full)
+        return out
+
+    def apply_limits(u, a):
+        for k in ("model_per_hour", "calls_per_minute", "max_queued"):
+            v = getattr(a, k)
+            if v is not None:
+                if v < 0:
+                    sys.exit(f"llm-mcp users: --{k.replace('_', '-')} can't be negative")
+                u[k] = v
+        if a.allow:
+            u["allow"] = folders(a.allow)
+
+    def new_key():
+        return "lmcp_" + secrets.token_urlsafe(32)
+    try:
+        if a.cmd == "add":
+            if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", a.name):
+                sys.exit("llm-mcp users: a name is 1-64 letters, digits, '.', '_' or '-'")
+            key = new_key()
+
+            def add(users):
+                if a.name in users:
+                    sys.exit(f"llm-mcp users: {a.name} already exists (rotate gives a new key)")
+                users[a.name] = {"key_sha256": key_hash(key), "admin": a.admin, "enabled": True, "created": time.time()}
+                apply_limits(users[a.name], a)
+            edit_users(USERS_FILE, add)
+            print(f"added {a.name}. Their key (shown only now; give it to them, it's stored only as a hash):\n\n  {key}\n")
+        elif a.cmd == "list":
+            users = read_users(USERS_FILE)["users"] if os.path.exists(USERS_FILE) else {}
+            if not users:
+                print(f"no users ({USERS_FILE})")
+            for name, u in sorted(users.items()):
+                print(f"{name:<20} {'admin' if u.get('admin') else 'user ':<6} {'enabled' if u.get('enabled', True) else 'DISABLED':<9}"
+                      f" model/h {u.get('model_per_hour', DEFAULT_MODEL_PER_HOUR):<5} calls/min {u.get('calls_per_minute', DEFAULT_CALLS_PER_MINUTE):<5}"
+                      f" waiting {u.get('max_queued', DEFAULT_USER_QUEUE):<3} folders: {', '.join(u.get('allow') or []) or '(the server’s)'}")
+        elif a.cmd in ("remove", "rotate", "set"):
+            key = new_key()
+
+            def change(users):
+                if a.name not in users:
+                    sys.exit(f"llm-mcp users: no user named {a.name}")
+                if a.cmd == "remove":
+                    del users[a.name]
+                elif a.cmd == "rotate":
+                    users[a.name]["key_sha256"] = key_hash(key)
+                else:
+                    u = users[a.name]
+                    if a.admin:
+                        u["admin"] = a.admin == "yes"
+                    if a.enabled:
+                        u["enabled"] = a.enabled == "yes"
+                    if a.clear_allow:
+                        u.pop("allow", None)
+                    apply_limits(u, a)
+            edit_users(USERS_FILE, change)
+            print({"remove": f"removed {a.name}", "set": f"updated {a.name}",
+                   "rotate": f"new key for {a.name} (the old one no longer works):\n\n  {key}\n"}[a.cmd])
+    except (OSError, ValueError) as e:
+        sys.exit(f"llm-mcp users: {USERS_FILE}: {e}")
+    return 0
+
+
+def env_default(name, cast, default):
+    """Every option can also come from an LLM_MCP_* environment variable (for systemd and containers)."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        sys.exit(f"llm-mcp: {name}={raw!r} is not a valid {cast.__name__}")
+
+
+def main():
+    global WORKER, CACHE_MB, MAX_FILES, MAX_DOCUMENTS, USERS, LOG_JSON
+    if sys.argv[1:2] == ["users"]:
+        sys.exit(users_main(sys.argv[2:]))
+    ap = argparse.ArgumentParser(prog="llm-mcp", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("--http", type=int, metavar="PORT", default=env_default("LLM_MCP_HTTP", int, None),
+                    help="serve Streamable HTTP on PORT (/mcp) instead of stdio  [LLM_MCP_HTTP]")
+    ap.add_argument("--host", default=env_default("LLM_MCP_HOST", str, "127.0.0.1"),
+                    help="with --http: address to listen on (default 127.0.0.1; any other needs a token)  [LLM_MCP_HOST]")
+    ap.add_argument("--token", default=os.environ.get("LLM_MCP_TOKEN") or None,
+                    help="with --http: require 'Authorization: Bearer TOKEN'  [LLM_MCP_TOKEN]")
+    ap.add_argument("--token-file", default=os.environ.get("LLM_MCP_TOKEN_FILE") or None, metavar="FILE",
+                    help="read the token from FILE (keeps it out of the process list)  [LLM_MCP_TOKEN_FILE]")
+    ap.add_argument("--allow", action="append", default=[], metavar="DIR",
+                    help="only accept paths under DIR (repeatable)  [LLM_MCP_ALLOW, separated by ':']")
+    ap.add_argument("--max-queue", type=int, default=env_default("LLM_MCP_MAX_QUEUE", int, 64),
+                    help="model requests that may wait before new ones are refused (default 64)  [LLM_MCP_MAX_QUEUE]")
+    ap.add_argument("--stall-timeout", type=float, default=env_default("LLM_MCP_STALL_TIMEOUT", float, STALL_TIMEOUT), metavar="S",
+                    help=f"abort a model call that reports no progress for S seconds (default {STALL_TIMEOUT}; 0 = never)  [LLM_MCP_STALL_TIMEOUT]")
+    ap.add_argument("--cache-mb", type=float, default=env_default("LLM_MCP_CACHE_MB", float, CACHE_MB),
+                    help=f"memory for cached scans and documents (default {CACHE_MB})  [LLM_MCP_CACHE_MB]")
+    ap.add_argument("--max-files", type=int, default=env_default("LLM_MCP_MAX_FILES", int, MAX_FILES),
+                    help=f"refuse folders with more files (default {MAX_FILES:,})  [LLM_MCP_MAX_FILES]")
+    ap.add_argument("--max-documents", type=int, default=env_default("LLM_MCP_MAX_DOCUMENTS", int, MAX_DOCUMENTS),
+                    help=f"documents per call (default {MAX_DOCUMENTS})  [LLM_MCP_MAX_DOCUMENTS]")
+    ap.add_argument("--grace", type=float, default=env_default("LLM_MCP_GRACE", float, 30.0), metavar="S",
+                    help="with --http: on SIGTERM, let running calls finish for up to S seconds (default 30)  [LLM_MCP_GRACE]")
+    ap.add_argument("--tls-cert", default=os.environ.get("LLM_MCP_TLS_CERT") or None, metavar="FILE",
+                    help="with --http: serve HTTPS with this certificate (PEM)  [LLM_MCP_TLS_CERT]")
+    ap.add_argument("--tls-key", default=os.environ.get("LLM_MCP_TLS_KEY") or None, metavar="FILE",
+                    help="the certificate's private key (PEM)  [LLM_MCP_TLS_KEY]")
+    ap.add_argument("--allow-plain-http", action="store_true", default=os.environ.get("LLM_MCP_ALLOW_PLAIN_HTTP") == "1",
+                    help="allow a non-loopback --host without TLS (only behind a TLS proxy)  [LLM_MCP_ALLOW_PLAIN_HTTP=1]")
+    ap.add_argument("--log-format", choices=["text", "json"], default=env_default("LLM_MCP_LOG_FORMAT", str, "text"),
+                    help="stderr log lines as text or JSON  [LLM_MCP_LOG_FORMAT]")
+    ap.add_argument("--list-tools", action="store_true", help="print the tools and exit")
+    ap.add_argument("--check", action="store_true", help="check the installation (tools load, LLM server reachable) and exit")
+    ap.add_argument("--version", action="version", version=f"llm-mcp {VERSION}")
+    a = ap.parse_args()
+    if a.list_tools:
+        for t in TOOLS:
+            first = re.match(r"(.*?[a-z)])\.(\s+(?=[A-Z])|$)", t.description)
+            print(f"{t.name:<22} {'model' if t.kind == 'llm' else 'local':<6} {first.group(1) if first else t.description}.")
+        return
+    if a.check:
+        st = server_models()
+        print(f"llm-mcp {VERSION} · Python {sys.version.split()[0]} · tools from {PROJECTS}")
+        fp = fingerprints()
+        for name in ("codeguide", "docchat", "qbuild", "git-ai-commit"):
+            print(f"  {'✗' if name in ENGINE_ERRORS else '✓'} {name:<14}" + (f": {ENGINE_ERRORS[name]}" if name in ENGINE_ERRORS else
+                  f"  sha256 {fp[name]['sha256']} · {fp[name]['modified']}"))
+        for prog in ("git", "pdftotext", "tesseract"):
+            print(f"  {'✓' if shutil.which(prog) else '✗'} {prog}" + ("" if shutil.which(prog) else " (not found: " +
+                  {"git": "codebase tools on git repos, commit_message", "pdftotext": "PDF documents",
+                   "tesseract": "scanned PDFs"}[prog] + " won't work)"))
+        print(f"  {'✓' if st['server'] else '✗'} LLM server {LLM_URL}" + (f": {st['loaded'] or 'no model loaded'}" if st["server"]
+                                                                          else " not reachable (model tools will say so)"))
+        sys.exit(1 if ENGINE_ERRORS else 0)
+    token = a.token
+    if a.token_file:
+        try:
+            with open(os.path.expanduser(a.token_file)) as f:
+                token = f.read().strip()
+        except OSError as e:
+            sys.exit(f"llm-mcp: cannot read the token file: {e}")
+        if not token:
+            sys.exit(f"llm-mcp: the token file {a.token_file} is empty")
+    LOG_JSON = a.log_format == "json"
+    USERS = UserStore()
+    loopback = a.host in ("127.0.0.1", "localhost", "::1")
+    if a.http is not None and not loopback and not token and not USERS.active:
+        sys.exit(f"llm-mcp: refusing to listen on {a.host} without authentication (add users with `llm-mcp users add`, "
+                 "or --token): anyone who can reach it could read your files")
+    if bool(a.tls_cert) != bool(a.tls_key):
+        sys.exit("llm-mcp: give both --tls-cert and --tls-key")
+    if a.http is not None and not loopback and not a.tls_cert and not a.allow_plain_http:
+        sys.exit(f"llm-mcp: refusing plain HTTP on {a.host}: keys would cross the network unencrypted. Give --tls-cert "
+                 "and --tls-key, or put a TLS proxy (e.g. Caddy) in front and pass --allow-plain-http")
+    tls = None
+    if a.tls_cert:
+        try:
+            tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(os.path.expanduser(a.tls_cert), os.path.expanduser(a.tls_key))
+        except (OSError, ssl.SSLError) as e:
+            sys.exit(f"llm-mcp: cannot use the TLS certificate / key: {e}")
+    allow = a.allow or [d for d in os.environ.get("LLM_MCP_ALLOW", "").split(":") if d]
+    CACHE_MB, MAX_FILES, MAX_DOCUMENTS = max(0.01, a.cache_mb), max(1, a.max_files), max(1, a.max_documents)
+    Paths.allow = [os.path.realpath(os.path.expanduser(d)) for d in allow]
+    for d in Paths.allow:
+        if not os.path.isdir(d):
+            log(f"warning: --allow {d} is not a folder")
+    sys.stdout = sys.stderr  # nothing but protocol messages may reach the real stdout
+    WORKER = Worker(a.max_queue, a.stall_timeout)
+    try:
+        JOBS.open()
+        JOBS.purge()
+        JOBS.recover()
+    except (OSError, sqlite3.Error) as e:  # background jobs unavailable; everything else still works
+        log("background jobs are unavailable", error=str(e), path=JOBS.path)
+        JOBS.db = None
+
+    def maintenance():
+        while True:
+            time.sleep(3600)
+            try:
+                if JOBS.db is not None:
+                    JOBS.purge()
+            except sqlite3.Error as e:
+                log("purging old jobs failed", error=str(e))
+    threading.Thread(target=maintenance, name="maintenance", daemon=True).start()
+    for name, err in ENGINE_ERRORS.items():
+        log(f"warning: {name} unavailable: {err}")
+    if a.http is not None:
+        try:
+            srv = serve_http(a.http, token, a.host, tls)
+        except OSError as e:
+            sys.exit(f"llm-mcp: cannot listen on {a.host}:{a.http}: {e.strerror}")
+        log(f"auth: {f'{len(USERS.users)} user key(s)' if USERS.active else ''}{' + ' if USERS.active and token else ''}"
+            f"{'token' if token else ''}{'none (loopback only)' if not token and not USERS.active else ''} · "
+            f"{'TLS' if tls else 'plain HTTP'} · allowed paths: {', '.join(Paths.allow) or 'all'} · "
+            f"stall {WORKER.stall:.0f} s · cache {CACHE_MB:.0f} MB · LLM server {'up' if server_models()['server'] else 'DOWN'}")
+        signal.signal(signal.SIGTERM, lambda *_: drain_and_exit(a.grace))
+        signal.signal(signal.SIGINT, lambda *_: drain_and_exit(a.grace))
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # stdio: the client owns the lifecycle
+        signal.signal(signal.SIGINT, lambda *_: os._exit(0))
+        serve_stdio()
+    os._exit(0)  # don't wait for a model call still running in a daemon thread
+
+
+if __name__ == "__main__":
+    main()

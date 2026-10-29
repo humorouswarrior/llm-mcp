@@ -1,0 +1,6 @@
+# Python bytecode from test runs
+__pycache__/
+*.pyc
+# virtual environments
+.venv/
+venv/

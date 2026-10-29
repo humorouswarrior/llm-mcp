@@ -1,0 +1,27 @@
+# Caddy in front of llm-mcp: HTTPS for clients on your network, while llm-mcp itself stays on 127.0.0.1.
+# (The alternative is llm-mcp's built-in TLS: --tls-cert / --tls-key. See DEPLOY.md.)
+#
+#   1. llm-mcp as usual: deploy/install.sh install   (listens on 127.0.0.1:8767, keys via `llm-mcp users add`)
+#   2. replace llm.example.lan with the name clients use, then: caddy run --config deploy/Caddyfile
+#
+# For a name only your LAN knows, `tls internal` makes Caddy its own small CA (clients must trust its root
+# certificate once: caddy trust). With a public domain, remove that line and Caddy gets a real certificate.
+llm.example.lan {
+	tls internal
+	encode gzip
+	# the MCP endpoint and the health check; /metrics stays reachable only from this machine
+	@mcp path /mcp /health
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8767 {
+			# answers stream (server-sent events): pass them through as they come
+			flush_interval -1
+			# long model calls: don't cut a request that's still being answered
+			transport http {
+				read_timeout 15m
+			}
+		}
+	}
+	handle {
+		respond "not found" 404
+	}
+}

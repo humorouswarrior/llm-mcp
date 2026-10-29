@@ -1,0 +1,30 @@
+# systemd user unit for llm-mcp (installed by deploy/install.sh, which fills in the @…@ values).
+# Edit settings in @CONF@/env, then: systemctl --user restart llm-mcp
+[Unit]
+Description=llm-mcp: MCP server for the local LLM tools (http://127.0.0.1:@PORT@/mcp)
+Documentation=file://@ROOT_URL@/DEPLOY.md
+# if the llama-server service is installed too (llm service install), start after it; the no-model tools
+# work without it, so it isn't required
+After=network.target llm-server.service
+# a crash loop stops after 5 failures in 2 minutes instead of spinning forever
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=@CONF@/env
+# quoted: the path may contain spaces (systemd splits ExecStart on whitespace)
+ExecStart=@PYTHON@ "@ROOT@/llm-mcp"
+# SIGTERM drains: running calls get LLM_MCP_GRACE seconds (30) to finish; systemd waits a little longer
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=3
+# resource ceilings: the cache is bounded at LLM_MCP_CACHE_MB, this is the hard stop
+MemoryMax=3G
+TasksMax=1024
+NoNewPrivileges=yes
+SyslogIdentifier=llm-mcp
+
+[Install]
+WantedBy=default.target

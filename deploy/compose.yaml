@@ -1,0 +1,40 @@
+# llm-mcp as a container (see DEPLOY.md, "Option C").
+#   export LLM_MCP_CODE=$HOME/code          # the folder (or a parent of the folders) the tools may read
+#   docker compose -f deploy/compose.yaml up -d --build
+# Needs the token file: deploy/install.sh token-file creates ~/.config/llm-mcp/token (or create it yourself).
+name: llm-mcp
+services:
+  llm-mcp:
+    build:
+      context: ../..                         # the projects/ folder: the tools llm-mcp wraps
+      dockerfile: mcp-server/deploy/Dockerfile
+      args:
+        UID: "${UID:-1000}"
+        GID: "${GID:-1000}"
+        HOME_DIR: "${HOME}"
+    image: llm-mcp:1.2.0
+    network_mode: host                       # reach llama-server on 127.0.0.1:8080; listen on 127.0.0.1 only
+    restart: unless-stopped
+    stop_grace_period: 45s                   # running calls get LLM_MCP_GRACE (30 s) to finish
+    read_only: true                          # nothing in the image can be changed…
+    tmpfs: [/tmp]
+    volumes:                                 # …and the code is mounted read-only
+      - "${LLM_MCP_CODE:?set LLM_MCP_CODE to the folder with your code}:${LLM_MCP_CODE}:ro"
+      - cache:${HOME}/.cache                 # file summaries, extracted PDF text
+      - data:${HOME}/.local/share/llm-mcp    # docs written by codebase_docs, the audit log, background jobs
+      # the token and users.json, read-only. The FOLDER is mounted, not the files: `llm-mcp users …` saves by
+      # replacing users.json, and a single-file mount would keep showing the old one
+      - "${HOME}/.config/llm-mcp:/run/llm-mcp:ro"
+    environment:
+      LLM_MCP_HTTP: "${LLM_MCP_PORT:-8767}"
+      LLM_MCP_ALLOW: "${LLM_MCP_CODE}"
+      LLM_MCP_TOKEN_FILE: /run/llm-mcp/token
+      LLM_MCP_USERS: /run/llm-mcp/users.json  # per-user keys (llm-mcp users add …, run on the host)
+      LLM_PORT: "${LLM_PORT:-8080}"
+    mem_limit: 3g
+    pids_limit: 1024
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  cache: {}
+  data: {}
