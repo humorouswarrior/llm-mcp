@@ -1,7 +1,8 @@
-# only the five tool files are copied; keep the build context small
+# only the five tool files and the playground page are copied; keep the build context small
 **
 !codebase-guide/codeguide
 !doc-chat/docchat
 !query-builder/qbuild
 !commit-writer/git-ai-commit
 !mcp-server/llm-mcp
+!mcp-server/playground

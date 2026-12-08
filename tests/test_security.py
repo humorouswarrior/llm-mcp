@@ -559,11 +559,16 @@ class PublicDemo(Base):
         self.assertEqual(call("198.51.100.3", 6, origin="https://evil.example.com")[0], 403)
 
     def test_public_demo_on_the_network_needs_a_policy(self):
-        self.add_user("alice")
         r = run("--http", str(T.free_port()), "--host", "0.0.0.0", "--allow-plain-http",
                 env={**self.env, "LLM_MCP_PUBLIC_DEMO": "1"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("group:public", r.stderr)
+        # with a policy it starts (no user keys needed: visitors are the public group)
+        self.write_policy({"version": "demo", "groups": {}, "rules": [
+            {"id": "public", "effect": "allow", "principals": ["group:public"], "tools": ["llm_status"]}]})
+        _, base = self.server("--host", "0.0.0.0", "--allow-plain-http", env={"LLM_MCP_PUBLIC_DEMO": "1"})
+        self.assertEqual(T.http_call(base + "/mcp", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})[0], 200)
 
     def test_policy_group_public_covers_only_anonymous_visitors(self):
         self.write_policy({"version": "demo", "groups": {},

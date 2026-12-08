@@ -23,6 +23,7 @@ COPY doc-chat/docchat             /opt/llm-tools/doc-chat/docchat
 COPY query-builder/qbuild         /opt/llm-tools/query-builder/qbuild
 COPY commit-writer/git-ai-commit  /opt/llm-tools/commit-writer/git-ai-commit
 COPY mcp-server/llm-mcp           /opt/llm-tools/mcp-server/llm-mcp
+COPY mcp-server/playground        /opt/llm-tools/mcp-server/playground
 
 # Run as your own user, with HOME at the same path as on the host, so "~/code/x" means the same thing inside and
 # outside. The cache and data folders are created here, owned by that user, so named volumes start with the right owner.

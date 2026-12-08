@@ -3277,7 +3277,7 @@ def main():
     LOG_JSON = a.log_format == "json"
     USERS = UserStore()
     loopback = a.host in ("127.0.0.1", "localhost", "::1")
-    if a.http is not None and not loopback and not token and not USERS.active:
+    if a.http is not None and not loopback and not token and not USERS.active and not PUBLIC_DEMO:  # (a demo needs a policy: below)
         sys.exit(f"llm-mcp: refusing to listen on {a.host} without authentication (add users with `llm-mcp users add`, "
                  "or --token): anyone who can reach it could read your files")
     if bool(a.tls_cert) != bool(a.tls_key):
