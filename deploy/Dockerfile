@@ -2,7 +2,7 @@
 # llm-mcp in a container. Build from the projects/ folder (the tools it wraps live next to it):
 #   docker compose -f mcp-server/deploy/compose.yaml up -d --build      (see DEPLOY.md)
 # llama-server stays on the host (it owns the GPU); the container reaches it over the host network.
-FROM python:3.12-slim
+FROM python:3.15-slim
 LABEL org.opencontainers.image.source="https://github.com/humorouswarrior/llm-mcp" \
       org.opencontainers.image.description="llm-mcp: MCP server for local LLM tools, with mTLS, an authorization policy and a hash-chained audit log" \
       org.opencontainers.image.licenses="MIT"
