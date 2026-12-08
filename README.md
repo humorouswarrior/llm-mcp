@@ -2,7 +2,7 @@
 
 # MCP server for the local tools: `llm-mcp`
 
-[![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![Docs](https://img.shields.io/badge/docs-humorouswarrior.github.io%2Fllm--mcp-e0a85a)](https://humorouswarrior.github.io/llm-mcp/) [![Image](https://img.shields.io/badge/image-ghcr.io%2Fhumorouswarrior%2Fllm--mcp-025579)](https://github.com/humorouswarrior/llm-mcp/pkgs/container/llm-mcp) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 > **TL;DR**
 >

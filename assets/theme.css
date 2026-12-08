@@ -1,0 +1,8 @@
+/* The portfolio's colours: near-black, amber-to-blue gradient */
+:root, [data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #553528;
+  --md-accent-fg-color: #5fb7dc;
+  --md-default-bg-color: #121212;
+  --md-typeset-a-color: #e0a85a;
+}
+.md-header, .md-tabs { background: linear-gradient(90deg, #553528, #025579); }

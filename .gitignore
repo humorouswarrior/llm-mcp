@@ -4,3 +4,5 @@ __pycache__/
 # virtual environments
 .venv/
 venv/
+site_src/
+site/

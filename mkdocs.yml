@@ -1,0 +1,35 @@
+# Documentation site: https://humorouswarrior.github.io/llm-mcp/ (built by .github/workflows/docs.yml from the
+# Markdown files in this repository; nothing is duplicated).
+site_name: llm-mcp
+site_description: An MCP server for local LLM tools, with mutual TLS, an authorization policy and a hash-chained audit log
+site_url: https://humorouswarrior.github.io/llm-mcp/
+repo_url: https://github.com/humorouswarrior/llm-mcp
+repo_name: humorouswarrior/llm-mcp
+docs_dir: site_src
+site_dir: site
+nav:
+  - Overview: index.md
+  - How to use: HOW-TO-USE.md
+  - Deploy: DEPLOY.md
+  - Security: SECURITY.md
+  - How it works: HOW-IT-WORKS.md
+theme:
+  name: material
+  palette:
+    scheme: slate
+    primary: custom
+    accent: custom
+  features: [navigation.sections, navigation.top, content.code.copy, search.highlight, toc.follow]
+extra_css: [assets/theme.css]
+markdown_extensions:
+  - tables
+  - admonition
+  - attr_list
+  - md_in_html
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
