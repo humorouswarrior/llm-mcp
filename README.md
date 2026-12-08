@@ -1,6 +1,15 @@
+<p align="center"><img src="assets/banner.svg" alt="llm-mcp: 16 local AI tools behind one MCP server" width="100%"></p>
+
 # MCP server for the local tools: `llm-mcp`
 
 [![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+> **TL;DR**
+>
+> - **What:** one Model Context Protocol server that gives coding assistants and any MCP client 16 local tools: code Q&A, document Q&A, SQL and regex builders, commit messages, change reviews.
+> - **Why trust it:** every answer carries its verification (citations checked, SQL run, regexes tested); code search 19 ms → 1.4 ms per query; 378 calls/s over stdio.
+> - **Security:** mutual TLS with live certificate rotation, a deny-by-default authorization policy and a hash-chained audit log, modelled on OpenConfig gNSI ([SECURITY.md](SECURITY.md)).
+> - **Try it:** `claude mcp add --scope user llm-tools -- llm-mcp`, then `llm-mcp --check`.
 
 **Project 7.1** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
 

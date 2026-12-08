@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="llm-mcp: 16 local AI tools behind one MCP server">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16120f"/><stop offset="1" stop-color="#0d141a"/></linearGradient>
+    <linearGradient id="brand" x1="0" x2="1"><stop offset="0" stop-color="#e0a85a"/><stop offset="1" stop-color="#5fb7dc"/></linearGradient>
+    <linearGradient id="edge" x1="0" x2="1"><stop offset="0" stop-color="#553528"/><stop offset="1" stop-color="#025579"/></linearGradient>
+    <radialGradient id="ga" cx="0.12" cy="0.15" r="0.6"><stop offset="0" stop-color="#553528" stop-opacity=".55"/><stop offset="1" stop-color="#553528" stop-opacity="0"/></radialGradient>
+    <radialGradient id="gb" cx="0.92" cy="0.9" r="0.6"><stop offset="0" stop-color="#025579" stop-opacity=".55"/><stop offset="1" stop-color="#025579" stop-opacity="0"/></radialGradient>
+    <clipPath id="card"><rect width="1200" height="300" rx="22"/></clipPath>
+    <style>
+      .name { font: 700 60px 'Segoe UI', Ubuntu, 'Helvetica Neue', Arial, sans-serif; }
+      .tag  { font: 500 24px 'Segoe UI', Ubuntu, 'Helvetica Neue', Arial, sans-serif; fill: #d9d9d9; }
+      .chip { font: 600 14px 'Segoe UI', Ubuntu, 'Helvetica Neue', Arial, sans-serif; fill: #f0f0f0; }
+      .who  { font: 600 18px 'Segoe UI', Ubuntu, 'Helvetica Neue', Arial, sans-serif; fill: #9a9a9a; letter-spacing: 1px; }
+      .pkt { animation: travel 3.4s linear infinite; } .pkt2 { animation: travel 3.4s linear infinite 1.7s; }
+      @keyframes travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+      .node { animation: pulse 3s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+      .n2 { animation-delay: .6s; } .n3 { animation-delay: 1.2s; } .n4 { animation-delay: 1.8s; } .n5 { animation-delay: 2.4s; }
+      @keyframes pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.3); } }
+      @media (prefers-reduced-motion: reduce) { .pkt, .pkt2, .node { animation: none; } }
+    </style>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="1200" height="300" fill="url(#bg)"/><rect width="1200" height="300" fill="url(#ga)"/><rect width="1200" height="300" fill="url(#gb)"/>
+    <g fill="none" stroke="url(#edge)" stroke-width="2.5" opacity=".9">
+      <path d="M930 90 L1050 60"/><path d="M1050 60 L1140 150"/><path d="M930 90 L1000 210"/><path d="M1000 210 L1140 150"/><path d="M1000 210 L1110 270"/><path d="M1050 60 L1000 210"/>
+    </g>
+    <circle r="5" fill="#e0a85a" class="pkt" style="offset-path: path('M930 90 L1050 60 L1140 150 L1000 210 L1110 270');"/><circle r="5" fill="#5fb7dc" class="pkt2" style="offset-path: path('M1110 270 L1000 210 L930 90 L1050 60 L1140 150');"/>
+    <g fill="#1b1b1b" stroke-width="3">
+      <circle class="node n1" cx="930" cy="90" r="11" stroke="#e0a85a"/><circle class="node n2" cx="1050" cy="60" r="11" stroke="#5fb7dc"/><circle class="node n3" cx="1140" cy="150" r="11" stroke="#e0a85a"/><circle class="node n4" cx="1000" cy="210" r="11" stroke="#5fb7dc"/><circle class="node n5" cx="1110" cy="270" r="11" stroke="#e0a85a"/>
+    </g>
+    
+    <text x="56" y="130" class="name" fill="url(#brand)">llm-mcp</text>
+    <text x="58" y="182" class="tag">16 local AI tools behind one MCP server</text>
+    <g transform="translate(58,222)"><g transform="translate(0,0)"><rect width="202" height="34" rx="17" fill="#1b1b1b" stroke="url(#edge)" stroke-width="2"/><text x="101.0" y="23" text-anchor="middle" class="chip">mTLS + cert rotation</text></g><g transform="translate(214,0)"><rect width="218" height="34" rx="17" fill="#1b1b1b" stroke="url(#edge)" stroke-width="2"/><text x="109.0" y="23" text-anchor="middle" class="chip">deny-by-default policy</text></g><g transform="translate(444,0)"><rect width="185" height="34" rx="17" fill="#1b1b1b" stroke="url(#edge)" stroke-width="2"/><text x="92.5" y="23" text-anchor="middle" class="chip">hash-chained audit</text></g><g transform="translate(641,0)"><rect width="76" height="34" rx="17" fill="#1b1b1b" stroke="url(#edge)" stroke-width="2"/><text x="38.0" y="23" text-anchor="middle" class="chip">Redis</text></g></g>
+  </g>
+</svg>
