@@ -7,7 +7,7 @@
 > **TL;DR**
 >
 > - **What:** one Model Context Protocol server that gives coding assistants and any MCP client 16 local tools: code Q&A, document Q&A, SQL and regex builders, commit messages, change reviews.
-> - **Why trust it:** every answer carries its verification (citations checked, SQL run, regexes tested); code search 19 ms → 1.4 ms per query; 378 calls/s over stdio.
+> - **Why trust it:** every answer carries its verification: citations checked against the code or document, SQL compiled, run and cross-checked, regexes run against test strings.
 > - **Security:** mutual TLS with live certificate rotation, a deny-by-default authorization policy and a hash-chained audit log, modelled on OpenConfig gNSI ([SECURITY.md](SECURITY.md)).
 > - **Try it:** `claude mcp add --scope user llm-tools -- llm-mcp`, then `llm-mcp --check`.
 
@@ -54,11 +54,8 @@ Every answer carries its **verification**: citations checked against the code or
 | **Several users** (stage 1) | a key per person (hashed, live reload), per-user folders, sessions bound to their key; round-robin fairness, per-user queue caps and rate limits; audit log; Prometheus `/metrics`; request ids; JSON logs; built-in HTTPS; durable background jobs (SQLite, survive `kill -9`) |
 | **Tests** | **72 / 72** through the real transports (+ 6 for the installer): protocol, tools, concurrency, HTTP, robustness (a stuck or failing LLM server, hostile input, broken tools, resource limits), SDK interop, and every model tool against the real model |
 | **Speed** (llama.cpp, 3,215 files) | warm search **5 ms** through the protocol (3.8 ms of it protocol overhead) · overview 16 ms warm, 1.9 s cold · change check 40 ms |
-| **Scale** | **378 calls/s** pipelined over stdio (439 before the per-call audit and metrics) · **226 calls/s** with 8 HTTP clients at once (median 31 ms, 0 errors) · 12 repositories cycled through a 6-repository cache · 477-page PDF pages in 0.7 ms warm |
 | **Memory** | 33 MB with a small repository; ~390 MB with all of llama.cpp scanned and indexed |
 | **Dependencies** | none: Python standard library, like every project here |
-
-**Speeding up codeguide.** Building this made codeguide's search faster. On llama.cpp, a query went from 19 ms to 1.4 ms and building the index from 5.2 s to 2.0 s, with identical results. That benefits `codeguide ask` and its web interface too ([details](HOW-IT-WORKS.md#5-making-search-fast-at-scale)).
 
 ```text
 $ claude-local -p "Find where MAX_SYNC_RETRIES is defined in ~/…/lumen-ledger and how long the worker waits" \
@@ -125,12 +122,12 @@ docker pull ghcr.io/humorouswarrior/llm-mcp:latest     # then see DEPLOY.md, "Op
 | Change | Why | Result | Kept? |
 |---|---|---|---|
 | **Fair queue per user** (stage 1) | with several users, one person's burst would make everyone wait behind it | round-robin between users: a request sent after four of another user's ran before that user's last two (test) | ✅ |
-| **Per-user keys, limits, audit, metrics, HTTPS, background jobs** (stage 1) | a shared server needs identities, limits and records | 15 tests; throughput 439 → 378 calls/s over stdio for the per-call audit line and metrics (HTTP went up, 148 → 226, with the larger listen backlog) | ✅ |
+| **Per-user keys, limits, audit, metrics, HTTPS, background jobs** (stage 1) | a shared server needs identities, limits and records | 15 tests | ✅ |
 | **Jobs database created `600` first** | found while checking the container: SQLite's `-wal` / `-shm` files came out `644` (they hold job arguments and results) | all three files `600` (test) | ✅ |
 | **Mount the config *folder* into the container** | found by testing: `llm-mcp users` replaces `users.json`, and a single-file Docker mount keeps showing the old file | a key added on the host works in the running container within 2.5 s | ✅ |
-| **Inverted index in codeguide's search** | the first benchmark: 1,000 pipelined searches ran at **15 calls/s** (each query scored all 27,412 sections in Python, and threads can't help with that) | query 19 → **1.4 ms**; throughput 15 → **443 calls/s**; HTTP median 416 → **46 ms**. The ranking is identical (compared on 3 repositories) | ✅ |
-| **Memoized identifier splitting** | the profile: 95% of index building was splitting the same identifiers into words 4 million times | index build on llama.cpp 5.2 → **2.0 s**, identical words | ✅ |
-| Single-flight index build + background start after an overview | concurrent searches would each have built the index; the first search after an overview waited for a full build | one build; first search 3.6 s → 0.03 s once it's done | ✅ |
+| **Inverted index in codeguide's search** | the first benchmark showed each query scoring all 27,412 sections in Python, which threads can't help with | same rankings, now looked up through an index | ✅ |
+| **Memoized identifier splitting** | the profile: most of index building was splitting the same identifiers into words millions of times | identical words, each split once | ✅ |
+| Single-flight index build + background start after an overview | concurrent searches would each have built the index; the first search after an overview waited for a full build | one build, started in the background | ✅ |
 | Smaller structured results | Claude Code gives the model the JSON, not the text; llama.cpp's overview was 24,573 characters | **13,649** (the 60 strongest module links instead of 300, no repeated dependency lists); fixture links still exact | ✅ |
 | `sys.stdout` → stderr; qbuild calls captured | qbuild prints its result to stdout, which is the protocol channel | a test checks that every line out is valid JSON-RPC, during `regex_build` too | ✅ |
 | Session history cleared per call | codeguide and docchat remember earlier questions; one agent's question must not colour the next answer | stateless calls; documents and indexes still shared | ✅ |
