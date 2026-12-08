@@ -65,7 +65,7 @@ jobs:
       - name: Build the image
         run: docker build -t llm-mcp:ci -f mcp-server/deploy/Dockerfile .
       - name: Scan it for known vulnerabilities (fixable HIGH and CRITICAL fail the build)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: llm-mcp:ci
           severity: HIGH,CRITICAL
