@@ -1,13 +1,13 @@
 # MCP server for the local tools: `llm-mcp`
 
-**Project 7.1** from [PROJECT-IDEAS](../../docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
+**Project 7.1** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
 
 | From | Tools |
 |---|---|
-| [`codeguide`](../codebase-guide/README.md) | `codebase_overview`, `codebase_search`, `codebase_ask`, `codebase_explain`, `codebase_docs` |
-| [`docchat`](../doc-chat/README.md) | `documents_read`, `documents_ask`, `documents_summarize` |
-| [`qbuild`](../query-builder/README.md) | `regex_build`, `sql_build` |
-| [`git ai-commit`](../commit-writer/README.md) | `commit_message` |
+| [`codeguide`](https://github.com/humorouswarrior/codebase-guide/blob/main/README.md) | `codebase_overview`, `codebase_search`, `codebase_ask`, `codebase_explain`, `codebase_docs` |
+| [`docchat`](https://github.com/humorouswarrior/doc-chat/blob/main/README.md) | `documents_read`, `documents_ask`, `documents_summarize` |
+| [`qbuild`](https://github.com/humorouswarrior/query-builder/blob/main/README.md) | `regex_build`, `sql_build` |
+| [`git ai-commit`](https://github.com/humorouswarrior/commit-writer/blob/main/README.md) | `commit_message` |
 | `codeguide diff` (new) | `explain_changes`: a branch, a range or uncommitted work, with reviewer risks; every claim cites a diff line |
 | the server | `llm_status`, `job_status`, `job_list`, `job_cancel` (background jobs) |
 

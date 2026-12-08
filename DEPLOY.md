@@ -431,7 +431,7 @@ The version is in `/health`, `llm_status` and `llm-mcp --version`. Each tool's f
   - two settings placed in the wrong section, which systemd would have ignored.
 
   The script wasn't run against your real systemd: installing a persistent service is your call.
-- **`llm service` and the preflight** ([`tests/test_llm_service.py`](../../tests/test_llm_service.py), 8 tests). These run in a sandbox, with stand-ins for `systemctl`, `systemd-run`, `pgrep` and `curl`; your real llama-server was never stopped. Covered:
+- **`llm service` and the preflight** ([`tests/test_llm_service.py`](https://github.com/humorouswarrior/llamacpp-setup/blob/main/tests/test_llm_service.py), 8 tests). These run in a sandbox, with stand-ins for `systemctl`, `systemd-run`, `pgrep` and `curl`; your real llama-server was never stopped. Covered:
   - the unit it writes (quoted path, restart limits in `[Unit]`, memory cap, passing `systemd-analyze verify`);
   - install with and without `--at-login`;
   - `llm start` using the service, and a preset run as a one-off under another name;
