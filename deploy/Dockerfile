@@ -3,6 +3,9 @@
 #   docker compose -f mcp-server/deploy/compose.yaml up -d --build      (see DEPLOY.md)
 # llama-server stays on the host (it owns the GPU); the container reaches it over the host network.
 FROM python:3.12-slim
+LABEL org.opencontainers.image.source="https://github.com/humorouswarrior/llm-mcp" \
+      org.opencontainers.image.description="llm-mcp: MCP server for local LLM tools, with mTLS, an authorization policy and a hash-chained audit log" \
+      org.opencontainers.image.licenses="MIT"
 
 # git: codebase tools and commit messages · poppler-utils: PDFs · tesseract: scanned PDFs
 # APT_OPTS: extra apt options for awkward networks, e.g. --build-arg APT_OPTS="-o Acquire::ForceIPv4=true"

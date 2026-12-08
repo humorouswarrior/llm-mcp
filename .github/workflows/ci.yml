@@ -73,3 +73,30 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+
+  # After the checks and the scan pass on main: publish the image to GitHub's container registry.
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [checks, image-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: mcp-server}
+      - uses: actions/checkout@v4
+        with: {repository: humorouswarrior/codebase-guide, path: codebase-guide}
+      - uses: actions/checkout@v4
+        with: {repository: humorouswarrior/doc-chat, path: doc-chat}
+      - uses: actions/checkout@v4
+        with: {repository: humorouswarrior/query-builder, path: query-builder}
+      - uses: actions/checkout@v4
+        with: {repository: humorouswarrior/commit-writer, path: commit-writer}
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push ghcr.io/humorouswarrior/llm-mcp
+        run: |
+          img=ghcr.io/humorouswarrior/llm-mcp
+          docker build -t "$img:latest" -t "$img:${GITHUB_SHA::12}" -f mcp-server/deploy/Dockerfile .
+          docker push "$img:latest" && docker push "$img:${GITHUB_SHA::12}"
