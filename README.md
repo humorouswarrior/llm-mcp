@@ -2,6 +2,10 @@
 
 **Project 7.1** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
 
+![llm-mcp demo: initialize, list tools, a code search, a code question answered with verified citations, and SQL that is compiled, run and cross-checked](assets/demo.gif)
+
+*Real calls to the real server over stdio, with real results and timings (local `coder` model on an RX 7700 XT). The model's thinking time is played faster, and the elapsed time on screen is the real one.*
+
 | From | Tools |
 |---|---|
 | [`codeguide`](https://github.com/humorouswarrior/codebase-guide/blob/main/README.md) | `codebase_overview`, `codebase_search`, `codebase_ask`, `codebase_explain`, `codebase_docs` |
