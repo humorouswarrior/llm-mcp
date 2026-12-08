@@ -39,6 +39,8 @@ jobs:
         run: |
           id=$(docker ps --filter "ancestor=redis:7-alpine" -q)
           docker exec "$id" redis-cli CONFIG SET requirepass ci-password
+      - name: Lint (Ruff, bug-class rules only)
+        run: cd mcp-server && pipx run ruff==0.8.4 check --select E9,F63,F7,F82 llm-mcp tests/
       - name: Server suite (protocol, tools, concurrency, HTTP, robustness, deployment, multi-user)
         run: python3 mcp-server/tests/test_mcp.py Protocol LocalTools Concurrency HTTP Robustness Deploy Stage1
       - name: Installer
