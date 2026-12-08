@@ -7,7 +7,9 @@ FROM python:3.12-slim
 # git: codebase tools and commit messages · poppler-utils: PDFs · tesseract: scanned PDFs
 # APT_OPTS: extra apt options for awkward networks, e.g. --build-arg APT_OPTS="-o Acquire::ForceIPv4=true"
 ARG APT_OPTS=""
+# upgrade first: the base image can lag behind Debian's security fixes (CI scans the result with Trivy)
 RUN apt-get -o Acquire::Retries=5 $APT_OPTS update \
+ && apt-get -o Acquire::Retries=5 $APT_OPTS upgrade -y --no-install-recommends \
  && apt-get -o Acquire::Retries=5 $APT_OPTS install -y --no-install-recommends git poppler-utils tesseract-ocr tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system safe.directory '*'
