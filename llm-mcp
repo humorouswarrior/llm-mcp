@@ -164,7 +164,28 @@ def server_models():
     return {"server": True, "models": models, "loaded": next((m["id"] for m in models if m["status"] == "loaded"), None)}
 
 
+# Model backend: the local llama.cpp server (default) or a cloud OpenAI-compatible API (LLM_CLOUD_URL, default
+# Groq's free tier; key in LLM_CLOUD_KEY_FILE). LLM_BACKEND sets the server's default; every model tool also takes
+# a `backend` argument, which the wrapped tools honour for that one call.
+BACKEND_DEFAULT = os.environ.get("LLM_BACKEND", "local") if os.environ.get("LLM_BACKEND", "local") in ("local", "cloud") else "local"
+CLOUD_MODEL = os.environ.get("LLM_CLOUD_MODEL", "openai/gpt-oss-120b")
+BACKEND_ARG = {"type": "string", "enum": ["local", "cloud"], "description":
+               "Which model runs the call: the local llama.cpp server, or a cloud model (default: the server's choice)."}
+
+
+def current_backend():
+    return getattr(_CTX, "backend", None) or BACKEND_DEFAULT
+
+
+def cloud_configured():
+    return bool(os.environ.get("LLM_CLOUD_KEY_FILE") or os.environ.get("LLM_CLOUD_KEY"))
+
+
 def pick_model(requested):
+    if current_backend() == "cloud":
+        if not cloud_configured():
+            raise ToolError("the cloud backend isn't configured on this server (no LLM_CLOUD_KEY_FILE); use backend: local")
+        return CLOUD_MODEL
     st = server_models()
     if not st["server"]:
         raise ToolError(f"the local LLM server is not running at {LLM_URL}: start it with `llm start`")
@@ -230,6 +251,27 @@ class User:
 
 
 LOCAL = User("local", admin=True, limited=False)       # stdio: the person who started the server
+# Public-demo mode (LLM_MCP_PUBLIC_DEMO=1): callers without a key are allowed, each as their own non-admin user
+# "public-<hash of their address>" with small limits; the authorization policy still applies to them.
+PUBLIC_DEMO = os.environ.get("LLM_MCP_PUBLIC_DEMO", "").lower() in ("1", "true", "yes")
+ALLOWED_ORIGINS = {o.strip() for o in os.environ.get("LLM_MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+PUBLIC_LIMITS = (int(os.environ.get("LLM_MCP_PUBLIC_MODEL_PER_HOUR", 20)), int(os.environ.get("LLM_MCP_PUBLIC_CALLS_PER_MINUTE", 20)))
+_PUBLIC_USERS, _PUBLIC_LOCK = {}, threading.Lock()
+
+
+def public_user(headers, peer):
+    """One user per visitor. Behind one proxy the visitor is the last X-Forwarded-For entry (the proxy appends
+    it; earlier entries can be forged)."""
+    hops = [h.strip() for h in (headers.get("X-Forwarded-For") or "").split(",") if h.strip()]
+    who = hops[-1] if hops else peer
+    name = "public-" + hashlib.sha256(who.encode()).hexdigest()[:10]
+    with _PUBLIC_LOCK:
+        if name not in _PUBLIC_USERS:
+            if len(_PUBLIC_USERS) > 10000:
+                _PUBLIC_USERS.clear()
+            _PUBLIC_USERS[name] = User(name, admin=False, model_per_hour=PUBLIC_LIMITS[0],
+                                       calls_per_minute=PUBLIC_LIMITS[1], max_queued=2)
+        return _PUBLIC_USERS[name]
 OPEN = User("anonymous", admin=True, limited=False)     # HTTP on loopback with no keys or token configured
 LEGACY = User("token", admin=True, limited=False)       # the single --token (from before per-user keys)
 
@@ -1181,7 +1223,7 @@ class Tool:
         self.engine = {"codebase": "codeguide", "explain": "codeguide", "documents": "docchat", "job": None, "regex": "qbuild", "sql": "qbuild",
                        "commit": "git-ai-commit"}.get(name.split("_")[0])
         if kind == "llm":  # any model tool can run as a background job (results kept; survives a restart)
-            params = {**params, "background": {"type": "boolean", "description":
+            params = {**params, "backend": BACKEND_ARG, "background": {"type": "boolean", "description":
                       "Run as a background job: returns a job_id at once; get the result with job_status. Queued jobs "
                       "survive a server restart. Use it for slow calls (e.g. codebase_docs)."}}
         self.input_schema = {"type": "object", "properties": params, "required": required, "additionalProperties": False}
@@ -1583,8 +1625,63 @@ def r_sql(o):
     return "\n".join(out)
 
 
-def t_commit(ctx, repo, body=False, hint=None, model=None):
-    root = Paths.resolve(repo, "dir")
+MAX_DIFF = 200_000
+
+
+def repo_from_diff(diff):
+    """A throwaway git repository whose staged changes are `diff` (a unified diff, e.g. from `git diff`): each
+    file's "before" side is rebuilt from the diff's context and removed lines, committed, and the diff is then
+    applied to the index. Returns the folder (the caller removes it)."""
+    if len(diff) > MAX_DIFF:
+        raise ToolError(f"the diff is too long (over {MAX_DIFF // 1000} kB)")
+    files, current = {}, None
+    for line in diff.splitlines():
+        if line.startswith("--- "):
+            old = line[4:].split("\t")[0].strip()
+            current = None if old == "/dev/null" else old[2:] if old.startswith("a/") else old
+            if current is not None:
+                files.setdefault(current, [])
+        elif line.startswith("+++ "):
+            continue
+        elif current is not None and line[:1] in (" ", "-") and not line.startswith("--- "):
+            files[current].append(line[1:])
+    if "@@" not in diff:
+        raise ToolError("that doesn't look like a unified diff (no @@ hunks); paste the output of `git diff`")
+    root = tempfile.mkdtemp(prefix="llm-mcp-diff-")
+    run = lambda *a, **kw: subprocess.run(["git", "-C", root, *a], capture_output=True, text=True, **kw)  # noqa: E731
+    run("init", "-q")
+    run("config", "user.name", "llm-mcp")
+    run("config", "user.email", "llm-mcp@localhost")
+    for path, lines in files.items():
+        full = os.path.realpath(os.path.join(root, path))
+        if not full.startswith(root + os.sep):
+            shutil.rmtree(root, ignore_errors=True)
+            raise ToolError(f"bad path in the diff: {path}")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+    run("add", "-A")
+    run("commit", "-q", "--allow-empty", "-m", "before")
+    r = run("apply", "--cached", "--recount", "--whitespace=nowarn", "-", input=diff if diff.endswith("\n") else diff + "\n")
+    if r.returncode != 0:
+        shutil.rmtree(root, ignore_errors=True)
+        raise ToolError(f"the diff could not be applied: {(r.stderr.strip().splitlines() or ['git apply failed'])[-1]}")
+    return root
+
+
+def t_commit(ctx, repo=None, body=False, hint=None, model=None, diff=None):
+    if bool(repo) == bool(diff):
+        raise ToolError("give either repo (a repository with staged changes) or diff (a pasted unified diff)")
+    if diff:
+        root = repo_from_diff(diff)
+        try:
+            return _commit(ctx, root, body, hint, model)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    return _commit(ctx, Paths.resolve(repo, "dir"), body, hint, model)
+
+
+def _commit(ctx, root, body, hint, model):
     r = subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
     if r.stdout.strip() != "true":
         raise ToolError(f"not inside a git repository: {root}")
@@ -1595,7 +1692,8 @@ def t_commit(ctx, repo, body=False, hint=None, model=None):
     cmd = [sys.executable, GIT_AI_COMMIT, "--print", "--model", model] + (["--body"] if body else []) + \
           ([f"--hint={hint}"] if hint else [])  # one argument: a hint starting with "-" isn't read as an option
     ctx.progress(f"asking {model} for a commit message…")
-    p = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env={**os.environ, "LLM_BACKEND": current_backend()})
     ctx.track(p)  # killed if the call is cancelled or stalls
     while True:
         try:
@@ -1627,6 +1725,8 @@ def t_status(ctx):
         roots = [e.root for e in CACHE.repos.values()]
         cached = {"repositories": roots if ctx.user.admin else len(roots), "document_sets": len(CACHE.docs)}
     return {"llm_server": st["server"], "url": LLM_URL, "loaded_model": st["loaded"], "models": st["models"],
+            "backends": {"default": BACKEND_DEFAULT, "local": st["server"], "cloud": cloud_configured(),
+                         "cloud_model": CLOUD_MODEL if cloud_configured() else None},
             "queue": WORKER.depth(), "cached": {**cached, "estimated_mb": round(CACHE.estimate_mb())},
             "server_stats": STATS.snapshot(), "version": VERSION, "unavailable": dict(ENGINE_ERRORS), "tools": FINGERPRINTS,
             "worker_alive": bool(WORKER.thread and WORKER.thread.is_alive()),
@@ -1984,9 +2084,11 @@ TOOLS = [
     Tool("commit_message", "Write a commit message",
          "A Conventional Commits message for the changes staged in a git repository (git-ai-commit). Only writes the "
          "message; never commits.",
-         {"repo": REPO, "body": S("boolean", "Also write a short bullet-point body."),
+         {"repo": REPO, "diff": S("string", "Instead of repo: a unified diff (the output of `git diff`) to describe.",
+                                   maxLength=200000),
+          "body": S("boolean", "Also write a short bullet-point body."),
           "hint": S("string", "Context the diff can't show (why the change was made).", maxLength=500), "model": MODEL},
-         ["repo"], t_commit, r_commit, kind="llm",
+         [], t_commit, r_commit, kind="llm",
          output={"message": {"type": "string"}, "subject": {"type": "string"}, "conventional": {"type": "boolean"}}),
     Tool("job_status", "Background job status",
          "The state of a background job (started with background: true on a model tool): queued, running (with its latest "
@@ -2226,8 +2328,14 @@ def execute(call):
     tool = TOOL_BY_NAME[call.tool]
     error, data, outcome = True, None, "error"
     _CTX.user = call.user  # Paths.resolve checks this user's folders
+    args = dict(call.args)
+    _CTX.backend = args.pop("backend", None) or BACKEND_DEFAULT
     try:
-        data = tool.fn(call, **call.args)
+        with contextlib.ExitStack() as stack:  # the wrapped tools read the backend from their own context
+            for engine in (cg, dc, qb):
+                if engine is not None and hasattr(engine, "use_backend"):
+                    stack.enter_context(engine.use_backend(_CTX.backend))
+            data = tool.fn(call, **args)
         call.check()
         text, error = clip(tool.render(data)), False
         result = {"content": [{"type": "text", "text": text}], "isError": False}
@@ -2546,13 +2654,15 @@ class HTTPHandler(BaseHTTPRequestHandler):
             return None
         if cert_user or user:
             return cert_user or user
+        if PUBLIC_DEMO and not key:
+            return public_user(self.headers, self.client_address[0])
         if not self.token and not USERS.active:
             return OPEN
         return None
 
     def allowed(self, path="/mcp"):
         origin = self.headers.get("Origin")
-        if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin):
+        if origin and origin not in ALLOWED_ORIGINS and not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin):
             self.reply(403, error(None, -32000, "forbidden origin"))
             return False
         self.auth_problem = None

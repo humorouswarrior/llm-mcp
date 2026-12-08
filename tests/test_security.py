@@ -474,5 +474,90 @@ class SharedLimits(Base):
         self.assertEqual(out, [False, False, True])
 
 
+
+# ── commit messages from a pasted diff; public-demo mode ──────────────────────
+DIFF = """diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -10,4 +10,5 @@ import math
+ 
+-def area(r):
+-    return 3.14 * r * r
++def area(r: float) -> float:
++    \"\"\"Area of a circle.\"\"\"
++    return math.pi * r * r
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++hello
++world
+"""
+
+
+class DiffRepo(unittest.TestCase):
+    def test_a_pasted_diff_becomes_exactly_the_staged_change(self):
+        root = M.repo_from_diff(DIFF)
+        try:
+            staged = subprocess.run(["git", "-C", root, "diff", "--cached", "--stat"], capture_output=True, text=True).stdout
+            self.assertIn("calc.py", staged)
+            self.assertIn("new.txt", staged)
+            body = subprocess.run(["git", "-C", root, "diff", "--cached"], capture_output=True, text=True).stdout
+            self.assertIn("+    return math.pi * r * r", body)
+            self.assertIn("-    return 3.14 * r * r", body)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_bad_diffs_are_refused(self):
+        with self.assertRaises(M.ToolError):
+            M.repo_from_diff("just some text, no hunks")
+        with self.assertRaises(M.ToolError):  # a path that would escape the throwaway repository
+            M.repo_from_diff("--- a/../../evil.txt\n+++ b/../../evil.txt\n@@ -1 +1 @@\n-a\n+b\n")
+        with self.assertRaises(M.ToolError):
+            M.repo_from_diff("@@" + "x" * (M.MAX_DIFF + 1))
+
+
+class PublicDemo(Base):
+    def test_anonymous_visitors_are_separate_limited_users_and_origins_are_checked(self):
+        _, base = self.server(env={"LLM_MCP_PUBLIC_DEMO": "1", "LLM_MCP_PUBLIC_CALLS_PER_MINUTE": "2",
+                                   "LLM_MCP_ALLOWED_ORIGINS": "https://tools.example.org"})
+        self.add_user("alice")  # keys exist, but the demo still lets keyless visitors in
+        time.sleep(2.2)
+
+        def call(ip, rid, origin=None):
+            h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "X-Forwarded-For": ip,
+                 **({"Origin": origin} if origin else {})}
+            init = {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+            import urllib.request, urllib.error
+            req = urllib.request.Request(base + "/mcp", json.dumps(init).encode(), h)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    sid = r.headers["Mcp-Session-Id"]
+            except urllib.error.HTTPError as e:
+                return e.code, None
+            body = {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "llm_status", "arguments": {}}}
+            req = urllib.request.Request(base + "/mcp", json.dumps(body).encode(), {**h, "Mcp-Session-Id": sid})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode()
+                if "event-stream" in r.headers.get("Content-Type", ""):
+                    msg = [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: ")][-1]
+                else:
+                    msg = json.loads(raw)
+                return r.status, msg["result"]
+
+        code, res = call("198.51.100.1", 1)
+        self.assertEqual(code, 200)
+        you = res["structuredContent"]["you"]
+        self.assertTrue(you["user"].startswith("public-"))
+        self.assertFalse(you["admin"])
+        self.assertTrue(call("198.51.100.1", 2)[1].get("isError") in (None, False))
+        self.assertTrue(call("198.51.100.1", 3)[1]["isError"], "the third call in a minute is over this visitor's limit")
+        self.assertFalse(call("198.51.100.2", 4)[1].get("isError"), "another visitor has their own limit")
+        self.assertEqual(call("198.51.100.3", 5, origin="https://tools.example.org")[0], 200)
+        self.assertEqual(call("198.51.100.3", 6, origin="https://evil.example.com")[0], 403)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
