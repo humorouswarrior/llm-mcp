@@ -1,5 +1,7 @@
 # MCP server for the local tools: `llm-mcp`
 
+[![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 **Project 7.1** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
 
 ![llm-mcp demo: initialize, list tools, a code search, a code question answered with verified citations, and SQL that is compiled, run and cross-checked](assets/demo.gif)
@@ -16,6 +18,21 @@
 | the server | `llm_status`, `job_status`, `job_list`, `job_cancel` (background jobs) |
 
 > 📦 **It needs its sibling projects.** The server loads codeguide, docchat, qbuild and git-ai-commit from the folders next to its own (`../codebase-guide/` and so on), so use it from the parent repository, cloned with `git clone --recurse-submodules`. Or point `LLM_MCP_PROJECTS` at a folder that holds those projects.
+
+### 🔐 Security, modelled on gNSI
+
+The server is treated like network-device management access, borrowing the ideas of OpenConfig **gNSI**
+([details](SECURITY.md)):
+
+- **Mutual TLS** with client certificates as identities, and **certificate rotation without a restart**: a new
+  certificate is validated before use, and a bad one is rejected while the old one keeps serving (like *certz*).
+- **Authorization policy**: deny by default, deny rules win, rules per user or group for tools and filesystem paths,
+  versioned, validated before going live, with `llm-mcp policy check` to explain any decision (like *authz* and *pathz*).
+- **Tamper-evident accounting**: a hash-chained (optionally HMAC) audit log with `llm-mcp audit verify`, copied to a
+  Redis stream (like *acctz*).
+- **Redis-shared rate limits** across instances (one atomic Lua script), falling back to local limits if Redis is down.
+- **Hardened containers**: non-root, read-only, no capabilities, no-new-privileges; a loopback-only Redis with a
+  password file and dangerous commands disabled.
 
 Every answer carries its **verification**: citations checked against the code or document, regexes run against independent tests, SQL compiled, run and cross-checked.
 

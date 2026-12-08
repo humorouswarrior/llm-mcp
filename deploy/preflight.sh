@@ -20,6 +20,7 @@ SUITES=(
   "codebase-guide|tests/test_codeguide.py|Offline|WithServer"
   "mcp-server|tests/test_mcp.py|Protocol LocalTools Concurrency HTTP Robustness Deploy Stage1|Interop WithModel"
   "mcp-server|tests/test_install.py||"
+  "mcp-server|tests/test_security.py||"   # Redis group skips itself without Docker or LLM_MCP_TEST_REDIS_URL
 )
 
 failed=0

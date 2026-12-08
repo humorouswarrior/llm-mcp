@@ -19,12 +19,12 @@ documents are kept in memory and rebuilt only when the files change. Python stan
 """
 import argparse, collections, concurrent.futures, contextlib, fnmatch, hashlib, http.client, importlib.machinery, importlib.util
 import io, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
-import uuid
+import hmac, uuid
 import fcntl, sqlite3, ssl
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 if sys.version_info < (3, 12):
     sys.exit(f"llm-mcp needs Python 3.12 or newer (this is {sys.version.split()[0]})")
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -221,8 +221,9 @@ DEFAULT_MODEL_PER_HOUR, DEFAULT_CALLS_PER_MINUTE, DEFAULT_USER_QUEUE = 120, 600,
 
 class User:
     def __init__(self, name, admin=False, allow=(), model_per_hour=None, calls_per_minute=None, max_queued=None,
-                 enabled=True, limited=True):
+                 enabled=True, limited=True, cert_cn=None):
         self.name, self.admin, self.allow, self.enabled = name, admin, [os.path.realpath(os.path.expanduser(a)) for a in allow], enabled
+        self.cert_cn = cert_cn  # the Common Name of this user's client certificate (mutual TLS), if they have one
         self.model_per_hour = model_per_hour if model_per_hour is not None else (DEFAULT_MODEL_PER_HOUR if limited else 0)
         self.calls_per_minute = calls_per_minute if calls_per_minute is not None else (DEFAULT_CALLS_PER_MINUTE if limited else 0)
         self.max_queued = max_queued if max_queued is not None else (DEFAULT_USER_QUEUE if limited else 0)
@@ -244,6 +245,7 @@ class UserStore:
 
     def __init__(self, path=USERS_FILE):
         self.path, self.users, self.by_hash, self.mtime, self.checked, self.error = path, {}, {}, None, 0.0, None
+        self.by_cn = {}
         self.lock = threading.Lock()
         self.maybe_reload(force=True)
 
@@ -265,29 +267,39 @@ class UserStore:
             if mtime == self.mtime:
                 return
             try:
-                users, by_hash = self.parse(read_users(self.path))
+                users, by_hash, by_cn = self.parse(read_users(self.path))
             except (OSError, ValueError, KeyError, TypeError) as e:
                 self.error = f"{type(e).__name__}: {e}"[:200]
                 log("users file is invalid: keeping the last good version", error=self.error)
                 self.mtime = mtime
                 return
-            self.users, self.by_hash, self.mtime, self.error = users, by_hash, mtime, None
+            self.users, self.by_hash, self.by_cn, self.mtime, self.error = users, by_hash, by_cn, mtime, None
             log(f"loaded {len(users)} user(s)", path=self.path)
 
     @staticmethod
     def parse(data):
-        users, by_hash = {}, {}
+        users, by_hash, by_cn = {}, {}, {}
         for name, u in (data.get("users") or {}).items():
             if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name) or not re.match(r"^[0-9a-f]{64}$", u["key_sha256"]):
                 raise ValueError(f"bad entry for user {name!r}")
+            cn = u.get("cert_cn")
+            if cn is not None and (not isinstance(cn, str) or not cn or cn in by_cn):
+                raise ValueError(f"bad or duplicate cert_cn for user {name!r}")
             user = User(name, bool(u.get("admin")), u.get("allow") or [], u.get("model_per_hour"), u.get("calls_per_minute"),
-                        u.get("max_queued"), u.get("enabled", True))
+                        u.get("max_queued"), u.get("enabled", True), cert_cn=cn)
             users[name], by_hash[u["key_sha256"]] = user, user
-        return users, by_hash
+            if cn:
+                by_cn[cn] = user
+        return users, by_hash, by_cn
 
     def authenticate(self, key):
         self.maybe_reload()
         u = self.by_hash.get(key_hash(key)) if key else None
+        return u if u and u.enabled else None
+
+    def by_certificate(self, cn):
+        self.maybe_reload()
+        u = self.by_cn.get(cn) if cn else None
         return u if u and u.enabled else None
 
     def get(self, name):
@@ -319,12 +331,38 @@ def edit_users(path, change):
 
 
 class RateLimits:
-    """Per user: model calls per hour and calls of any kind per minute (sliding windows)."""
+    """Per user: model calls per hour and calls of any kind per minute (sliding windows). With LLM_MCP_REDIS_URL
+    the windows live in Redis (sorted sets updated by one Lua script), so every instance sharing that Redis
+    enforces one limit; if Redis is unreachable each instance falls back to its own windows."""
 
     def __init__(self):
         self.lock, self.model, self.calls = threading.Lock(), collections.defaultdict(deque), collections.defaultdict(deque)
+        self.redis_failed = False
 
     def check(self, user, is_model):
+        if REDIS is not None:
+            try:
+                return self.check_redis(user, is_model)
+            except RedisError as e:
+                if not self.redis_failed:
+                    log("Redis rate limits unavailable: using this instance's own", error=str(e))
+                self.redis_failed = True
+        return self.check_local(user, is_model)
+
+    def check_redis(self, user, is_model):
+        keys, argv = [f"llm-mcp:rl:{user.name}:calls"], [60000, user.calls_per_minute]
+        if is_model:
+            keys.append(f"llm-mcp:rl:{user.name}:model")
+            argv += [3600000, user.model_per_hour]
+        now = int(time.time() * 1000)
+        which, wait_ms = REDIS.call("EVAL", RATE_SCRIPT, len(keys), *keys, now, f"{now}-{uuid.uuid4().hex[:8]}", *argv)
+        self.redis_failed = False
+        if not which:
+            return None
+        limit, what = (user.calls_per_minute, "calls per minute") if which == 1 else (user.model_per_hour, "model calls per hour")
+        return f"rate limit for {user.name}: {limit} {what}; try again in {max(1, wait_ms // 1000 + 1)} s"
+
+    def check_local(self, user, is_model):
         now = time.time()
         with self.lock:
             for q, window, limit, what in ((self.calls[user.name], 60, user.calls_per_minute, "calls per minute"),
@@ -343,11 +381,20 @@ class RateLimits:
 
 
 class Audit:
-    """One JSON line per call (and per failed login) in DATA/audit.log, rotated at 10 MB (5 kept). Long text
-    arguments are cut; nothing in a result is logged except whether it was verified."""
+    """One JSON line per call (and per failed login, denial, policy or certificate change) in DATA/audit.log,
+    rotated at 10 MB (5 kept). Long text arguments are cut; nothing in a result is logged except whether it was
+    verified.
 
-    def __init__(self, path, max_bytes=10 * 2 ** 20, keep=5):
+    The lines form a hash chain, the way accounting records are protected on network devices: each carries a
+    sequence number, the hash of the line before it (`prev`) and its own hash over its canonical JSON. Editing,
+    inserting or removing any line breaks the chain from that point, and `llm-mcp audit verify` says where. With
+    LLM_MCP_AUDIT_KEY_FILE the hash is an HMAC, so someone who can write the file but not read the key cannot
+    rebuild a valid chain. Records are also copied to a Redis stream when LLM_MCP_REDIS_URL is set."""
+    GENESIS = "0" * 64
+
+    def __init__(self, path, max_bytes=10 * 2 ** 20, keep=5, key=None):
         self.path, self.max_bytes, self.keep, self.lock, self.failed = path, max_bytes, keep, threading.Lock(), False
+        self.key, self.prev, self.seq = key, None, 0
 
     @staticmethod
     def summarise(args):
@@ -363,11 +410,44 @@ class Audit:
             out["schema"] = f"({len(args['schema'])} chars)"
         return out
 
+    @staticmethod
+    def digest(record, key=None):
+        """Hash of a record without its own `hash` field, over sorted-key compact JSON."""
+        body = json.dumps({k: v for k, v in record.items() if k != "hash"}, sort_keys=True, separators=(",", ":"),
+                          default=str).encode()
+        return hmac.new(key, body, hashlib.sha256).hexdigest() if key else hashlib.sha256(body).hexdigest()
+
+    def files(self):
+        """The log and its rotated copies, oldest first."""
+        return [p for p in [f"{self.path}.{i}" for i in range(self.keep, 0, -1)] + [self.path] if os.path.exists(p)]
+
+    def _resume(self):
+        """Continue the chain from the newest record on disk (also across a restart or a rotation)."""
+        self.prev, self.seq = self.GENESIS, 0
+        for p in reversed(self.files()):
+            last = None
+            with open(p, "rb") as f:
+                for line in f:
+                    if line.strip():
+                        last = line
+            if last:
+                try:
+                    rec = json.loads(last)
+                    self.prev, self.seq = rec.get("hash") or self.GENESIS, int(rec.get("seq") or 0)
+                except (ValueError, TypeError):
+                    pass
+                return
+
     def write(self, **entry):
-        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}, default=str) + "\n"
         with self.lock:
             try:
                 os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                if self.prev is None:
+                    self._resume()
+                rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **entry, "seq": self.seq + 1, "prev": self.prev}
+                rec = json.loads(json.dumps(rec, default=str))  # the exact values a verifier will read back
+                rec["hash"] = self.digest(rec, self.key)
+                line = json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n"
                 if os.path.exists(self.path) and os.path.getsize(self.path) + len(line) > self.max_bytes:
                     for i in range(self.keep - 1, 0, -1):
                         if os.path.exists(f"{self.path}.{i}"):
@@ -376,11 +456,410 @@ class Audit:
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a") as f:
                     f.write(line)
-                self.failed = False
+                self.prev, self.seq, self.failed = rec["hash"], rec["seq"], False
             except OSError as e:
                 if not self.failed:  # say it once, not on every call; calls never fail because of the audit log
                     log("cannot write the audit log", error=str(e), path=self.path)
                 self.failed = True
+                return
+        if REDIS is not None:
+            REDIS_SINK.put(line)
+
+    def verify(self):
+        """Walk every kept file, oldest first. Returns a report: records checked, where the chain starts, and the
+        first problem found (file, line, what)."""
+        report = {"files": self.files(), "records": 0, "unchained": 0, "first_seq": None, "last_seq": None,
+                  "keyed": bool(self.key), "ok": True, "problem": None}
+        prev = None
+        for p in report["files"]:
+            with open(p, "rb") as f:
+                for n, raw in enumerate(f, 1):
+                    if not raw.strip():
+                        continue
+                    where = f"{os.path.basename(p)}:{n}"
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        report.update(ok=False, problem=f"{where}: not valid JSON")
+                        return report
+                    if "hash" not in rec:  # written before hash chaining existed
+                        if prev is not None:
+                            report.update(ok=False, problem=f"{where}: unchained record after the chain began")
+                            return report
+                        report["unchained"] += 1
+                        continue
+                    if rec.get("hash") != self.digest(rec, self.key):
+                        report.update(ok=False, problem=f"{where}: record changed (hash mismatch, seq {rec.get('seq')})")
+                        return report
+                    if prev is not None:
+                        if rec.get("prev") != prev["hash"]:
+                            report.update(ok=False, problem=f"{where}: chain broken (prev does not match seq {prev.get('seq')})")
+                            return report
+                        if rec.get("seq") != prev.get("seq", 0) + 1:
+                            report.update(ok=False, problem=f"{where}: sequence jumps from {prev.get('seq')} to {rec.get('seq')} (records missing)")
+                            return report
+                    elif report["first_seq"] is None:
+                        report["first_seq"] = rec.get("seq")
+                    prev = rec
+                    report["records"] += 1
+                    report["last_seq"] = rec.get("seq")
+        return report
+
+
+# ── security: authorization policy, certificate identities, Redis ─────────────
+POLICY_FILE = os.path.expanduser(os.environ.get("LLM_MCP_POLICY", "~/.config/llm-mcp/policy.json"))
+POLICY_FIELDS = {"id", "effect", "principals", "tools", "paths", "description"}
+
+
+class PolicyError(ValueError):
+    pass
+
+
+def path_glob(pattern):
+    """A path pattern as a regex. `**` crosses folders, `*` and `?` stay inside one segment, `~` is expanded;
+    `dir/**` also matches `dir` itself."""
+    pat = os.path.expanduser(pattern)
+    if not pat.startswith("/") and not pat.startswith("**"):
+        raise PolicyError(f"path pattern {pattern!r} must be absolute (or start with ~ or **)")
+    out, i = "", 0
+    while i < len(pat):
+        if pat.startswith("/**", i) and i + 3 == len(pat):
+            out += r"(?:/.*)?"
+            i += 3
+        elif pat.startswith("**/", i):
+            out += r"(?:.*/)?"
+            i += 3
+        elif pat.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pat[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif pat[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(pat[i])
+            i += 1
+    return re.compile(out + r"\Z")
+
+
+class Rule:
+    def __init__(self, d, groups):
+        if not isinstance(d, dict):
+            raise PolicyError("every rule must be an object")
+        rid = d.get("id")
+        if not isinstance(rid, str) or not re.match(r"^[A-Za-z0-9_.:-]{1,64}$", rid):
+            raise PolicyError(f"rule id {rid!r}: 1-64 letters, digits or _ . : -")
+        unknown = set(d) - POLICY_FIELDS
+        if unknown:
+            raise PolicyError(f"rule {rid}: unknown field(s) {', '.join(sorted(unknown))}")
+        if d.get("effect") not in ("allow", "deny"):
+            raise PolicyError(f"rule {rid}: effect must be allow or deny")
+        for field in ("principals", "tools"):
+            v = d.get(field)
+            if not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v):
+                raise PolicyError(f"rule {rid}: {field} must be a non-empty list of strings")
+        for pr in d["principals"]:
+            if pr.startswith("group:") and pr[6:] not in groups:
+                raise PolicyError(f"rule {rid}: unknown group {pr[6:]!r}")
+        unknown_tools = [t for t in d["tools"] if not any(fnmatch.fnmatchcase(n, t) for n in TOOL_BY_NAME)]
+        if unknown_tools:
+            raise PolicyError(f"rule {rid}: no tool matches {', '.join(unknown_tools)}")
+        paths = d.get("paths")
+        if paths is not None and (not isinstance(paths, list) or not paths or not all(isinstance(x, str) and x for x in paths)):
+            raise PolicyError(f"rule {rid}: paths must be a non-empty list of patterns")
+        self.id, self.effect, self.principals, self.tools = rid, d["effect"], d["principals"], d["tools"]
+        self.path_patterns = paths
+        self.paths = [path_glob(p) for p in paths] if paths else None
+
+    def applies(self, user, groups, tool, call_paths):
+        if not any(p == "*" or p == user.name or (p.startswith("group:") and p[6:] in groups) for p in self.principals):
+            return False
+        if not any(fnmatch.fnmatchcase(tool, t) for t in self.tools):
+            return False
+        if self.paths is None:
+            return True
+        hit = [any(rx.match(cp) for rx in self.paths) for cp in call_paths]
+        if self.effect == "deny":  # a deny covers a call that touches ANY matching path
+            return any(hit)
+        return all(hit)  # an allow covers a call only if EVERY path it touches is inside (a call touching none is)
+
+
+class Decision:
+    def __init__(self, allowed, rule=None, reason="", paths=()):
+        self.allowed, self.rule, self.reason, self.paths = allowed, rule, reason, list(paths)
+
+    def as_dict(self):
+        return {"allowed": self.allowed, "rule": self.rule, "reason": self.reason, "paths": self.paths}
+
+
+def call_paths(args):
+    """Every filesystem path a call would touch, resolved (symlinks too) so a link can't escape a pattern."""
+    def usable(v):  # malformed values (e.g. with a NUL byte) are rejected with a clear error by Paths.resolve later
+        return isinstance(v, str) and v.strip() and "\0" not in v
+    out = []
+    for k in ("repo", "db", "out"):
+        if usable(args.get(k)):
+            out.append(os.path.realpath(os.path.expanduser(args[k].strip())))
+    for p in args.get("paths") or []:
+        if usable(p):
+            out.append(os.path.realpath(os.path.expanduser(p.strip())))
+    if usable(args.get("file")):
+        base = os.path.expanduser(args["repo"]) if usable(args.get("repo")) else ""
+        out.append(os.path.realpath(os.path.join(base, os.path.expanduser(args["file"].strip()))))
+    return out
+
+
+class Policy:
+    """Authorization policy (policy.json), modelled on gNSI's authz and pathz services: deny by default, deny
+    rules win over allow rules, rules name principals (user names, group:NAME or *), tools (glob patterns) and
+    optionally filesystem paths: an allow rule with paths covers a call only if every path the call touches
+    matches one (a call that touches no file, like sql_build with only a schema, does); a deny rule with paths
+    covers a call that touches any matching path. The file carries a version; a new version is validated completely before it
+    replaces the running one, and an invalid edit keeps the last good policy (reported in /health and audited).
+    Without the file every authenticated user may call every tool, as before. The local stdio user (the person
+    who started the server) is never restricted."""
+
+    def __init__(self, path=POLICY_FILE):
+        self.path, self.version, self.rules, self.groups = path, None, None, {}
+        self.mtime, self.checked, self.error, self.lock = None, 0.0, None, threading.Lock()
+        self.maybe_reload(force=True)
+
+    @property
+    def active(self):
+        return self.rules is not None
+
+    @staticmethod
+    def parse(data):
+        if not isinstance(data, dict):
+            raise PolicyError("the policy must be a JSON object")
+        unknown = set(data) - {"version", "groups", "rules", "description"}
+        if unknown:
+            raise PolicyError(f"unknown top-level field(s) {', '.join(sorted(unknown))}")
+        version = data.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise PolicyError("version is required (any string, e.g. a date; change it with every edit)")
+        groups = data.get("groups") or {}
+        if not isinstance(groups, dict) or not all(isinstance(v, list) and all(isinstance(m, str) for m in v) for v in groups.values()):
+            raise PolicyError("groups must map a name to a list of user names")
+        rules = data.get("rules")
+        if not isinstance(rules, list) or not rules:
+            raise PolicyError("rules must be a non-empty list")
+        parsed = [Rule(r, groups) for r in rules]
+        ids = [r.id for r in parsed]
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise PolicyError(f"duplicate rule id(s): {', '.join(dup)}")
+        return version.strip(), {k: set(v) for k, v in groups.items()}, parsed
+
+    def maybe_reload(self, force=False):
+        if not force and time.time() - self.checked < 2:
+            return
+        with self.lock:
+            self.checked = time.time()
+            try:
+                mtime = os.stat(self.path).st_mtime_ns
+            except OSError:
+                if self.rules is not None:
+                    log("policy file disappeared: keeping the policy already loaded", version=self.version)
+                return
+            if mtime == self.mtime:
+                return
+            self.mtime = mtime
+            try:
+                with open(self.path) as f:
+                    version, groups, rules = self.parse(json.load(f))
+            except (OSError, ValueError) as e:
+                self.error = f"{type(e).__name__}: {e}"[:300]
+                log("policy file is invalid: keeping the last good version", error=self.error, version=self.version)
+                if AUDIT:
+                    AUDIT.write(outcome="policy-rejected", error=self.error, kept_version=self.version)
+                return
+            old = self.version
+            self.version, self.groups, self.rules, self.error = version, groups, rules, None
+            log(f"policy {version} loaded ({len(rules)} rules)", previous=old)
+            if AUDIT:
+                AUDIT.write(outcome="policy-loaded", version=version, previous=old, rules=len(rules))
+
+    def decide(self, user, tool, args):
+        self.maybe_reload()
+        paths = call_paths(args or {})
+        if user is LOCAL:
+            return Decision(True, None, "local stdio user", paths)
+        if not self.active:
+            return Decision(True, None, "no policy file: every authenticated user may call every tool", paths)
+        groups = {g for g, members in self.groups.items() if user.name in members}
+        for r in self.rules:
+            if r.effect == "deny" and r.applies(user, groups, tool, paths):
+                return Decision(False, r.id, f"rule {r.id} denies {tool}", paths)
+        for r in self.rules:
+            if r.effect == "allow" and r.applies(user, groups, tool, paths):
+                return Decision(True, r.id, f"rule {r.id} allows {tool}", paths)
+        return Decision(False, None, f"no rule allows {user.name} to call {tool}"
+                        + (f" on {', '.join(paths)}" if paths else "") + " (deny by default)", paths)
+
+
+# ── Redis: shared rate limits across instances, and the audit stream ──────────
+class RedisError(Exception):
+    pass
+
+
+class Redis:
+    """A minimal Redis client (RESP2, standard library only): enough for AUTH, SELECT, PING, EVAL and XADD.
+    redis://[user:password@]host[:port][/db], or rediss:// for TLS (LLM_MCP_REDIS_CA for a private CA). The
+    password can come from LLM_MCP_REDIS_PASSWORD_FILE instead, so it never appears in a URL, the environment or
+    the process list."""
+
+    def __init__(self, url, password=None, timeout=2.0, ca=None):
+        m = re.match(r"^(rediss?)://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/]+)(?::(\d+))?(?:/(\d+))?/?$", url or "")
+        if not m:
+            raise ValueError("expected redis://[user:password@]host[:port][/db] or rediss://…")
+        scheme, self.username, url_pw, self.host, port, db = m.groups()
+        self.tls, self.port, self.db = scheme == "rediss", int(port or 6379), int(db or 0)
+        self.password = password if password is not None else (urllib.parse.unquote(url_pw) if url_pw else None)
+        self.username = urllib.parse.unquote(self.username) if self.username else None
+        self.timeout, self.ca, self.sock, self.buf = timeout, ca, None, b""
+        self.lock = threading.Lock()
+
+    def describe(self):
+        return f"{'rediss' if self.tls else 'redis'}://{self.host}:{self.port}/{self.db}"
+
+    def _connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.tls:
+            ctx = ssl.create_default_context(cafile=self.ca) if self.ca else ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=self.host)
+        self.sock, self.buf = sock, b""
+        try:
+            if self.password:
+                self._send(*(("AUTH", self.username, self.password) if self.username else ("AUTH", self.password)))
+            if self.db:
+                self._send("SELECT", str(self.db))
+        except BaseException:  # a refused password or database: don't keep the half-open connection
+            self.close()
+            raise
+
+    @staticmethod
+    def encode(*args):
+        out = [b"*%d\r\n" % len(args)]
+        for a in args:
+            b = a if isinstance(a, bytes) else str(a).encode()
+            out.append(b"$%d\r\n%s\r\n" % (len(b), b))
+        return b"".join(out)
+
+    def _readline(self):
+        while b"\r\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("Redis closed the connection")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\r\n", 1)
+        return line
+
+    def _read(self):
+        line = self._readline()
+        kind, rest = line[:1], line[1:]
+        if kind == b"+":
+            return rest.decode()
+        if kind == b"-":
+            raise RedisError(rest.decode())
+        if kind == b":":
+            return int(rest)
+        if kind == b"$":
+            n = int(rest)
+            if n < 0:
+                return None
+            while len(self.buf) < n + 2:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("Redis closed the connection")
+                self.buf += chunk
+            data, self.buf = self.buf[:n], self.buf[n + 2:]
+            return data.decode("utf-8", "replace")
+        if kind == b"*":
+            n = int(rest)
+            return None if n < 0 else [self._read() for _ in range(n)]
+        raise RedisError(f"unexpected reply {line[:40]!r}")
+
+    def _send(self, *args):
+        self.sock.sendall(self.encode(*args))
+        return self._read()
+
+    def call(self, *args):
+        with self.lock:
+            for attempt in (1, 2):  # one reconnect: Redis restarted, or an idle connection was dropped
+                try:
+                    if self.sock is None:
+                        self._connect()
+                    return self._send(*args)
+                except (OSError, ConnectionError) as e:
+                    self.close()
+                    if attempt == 2:
+                        raise RedisError(f"{type(e).__name__}: {e}") from None
+                except RedisError:
+                    raise
+
+    def close(self):
+        try:
+            if self.sock:
+                self.sock.close()
+        except OSError:
+            pass
+        self.sock = None
+
+
+# Both windows checked and recorded in one atomic step, so instances behind a load balancer share one limit.
+RATE_SCRIPT = """
+local now = tonumber(ARGV[1])
+for i = 1, #KEYS do
+  local window, limit = tonumber(ARGV[i * 2 + 1]), tonumber(ARGV[i * 2 + 2])
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], 0, now - window)
+  if limit > 0 and redis.call('ZCARD', KEYS[i]) >= limit then
+    local oldest = redis.call('ZRANGE', KEYS[i], 0, 0, 'WITHSCORES')
+    return {i, math.floor(tonumber(oldest[2]) + window - now)}
+  end
+end
+for i = 1, #KEYS do
+  redis.call('ZADD', KEYS[i], now, ARGV[2])
+  redis.call('PEXPIRE', KEYS[i], tonumber(ARGV[i * 2 + 1]))
+end
+return {0, 0}
+"""
+
+
+class RedisSink:
+    """Copies audit records to a Redis stream from a background thread, so a slow or missing Redis never delays
+    a call. The local audit file stays the record of truth; records that can't be sent are counted."""
+
+    def __init__(self, stream="llm-mcp:audit", maxlen=100000):
+        self.q, self.stream, self.maxlen, self.thread, self.dropped, self.sent = queue.Queue(10000), stream, maxlen, None, 0, 0
+        self.last_error = None
+
+    def put(self, line):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, name="audit-redis", daemon=True)
+            self.thread.start()
+        try:
+            self.q.put_nowait(line)
+        except queue.Full:
+            self.dropped += 1
+
+    def run(self):
+        while True:
+            line = self.q.get()
+            try:
+                REDIS.call("XADD", self.stream, "MAXLEN", "~", str(self.maxlen), "*", "record", line.strip())
+                self.sent, self.last_error = self.sent + 1, None
+            except RedisError as e:
+                self.dropped += 1
+                if self.last_error is None:
+                    log("cannot copy audit records to Redis", error=str(e))
+                self.last_error = str(e)
+
+
+REDIS = None
+REDIS_SINK = RedisSink()
 
 
 class Metrics:
@@ -433,8 +912,20 @@ class Metrics:
 
 
 USERS, RATES, METRICS = None, RateLimits(), Metrics()
+def read_secret(path):
+    """A secret from a file (keys never go in the environment or on a command line)."""
+    with open(os.path.expanduser(path), "rb") as f:
+        data = f.read().strip()
+    if not data:
+        raise ValueError(f"{path} is empty")
+    return data
+
+
+AUDIT_KEY = read_secret(os.environ["LLM_MCP_AUDIT_KEY_FILE"]) if os.environ.get("LLM_MCP_AUDIT_KEY_FILE") else None
 AUDIT = Audit(os.environ.get("LLM_MCP_AUDIT") or os.path.join(DATA, "audit.log"),
-              max_bytes=int(os.environ.get("LLM_MCP_AUDIT_MAX_BYTES") or 10 * 2 ** 20))
+              max_bytes=int(os.environ.get("LLM_MCP_AUDIT_MAX_BYTES") or 10 * 2 ** 20), key=AUDIT_KEY)
+POLICY = None
+TLS = None
 
 
 class Stats:
@@ -1898,6 +2389,15 @@ class Connection:
                        f"{name} is unavailable: {tool.engine} could not be loaded ({ENGINE_ERRORS[tool.engine]}). "
                        "The other tools still work."}], "isError": True}})
             return
+        decision = POLICY.decide(self.user, name, args) if POLICY else None
+        if decision is not None and not decision.allowed:
+            STATS.record(name, 0, True)
+            METRICS.inc("llm_mcp_denied_total", tool=name, user=self.user.name)
+            AUDIT.write(user=self.user.name, tool=name, outcome="denied", rule=decision.rule, policy=POLICY.version,
+                        reason=decision.reason, args=Audit.summarise(args))
+            self.send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text":
+                       f"denied by policy {POLICY.version}: {decision.reason}"}], "isError": True}})
+            return
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
         token = meta.get("progressToken")
         if isinstance(token, bool) or not isinstance(token, (str, int)):
@@ -2029,14 +2529,23 @@ class HTTPHandler(BaseHTTPRequestHandler):
             self.connection.do_handshake()  # here, in this connection's thread: a slow client can't stall the others
 
     def auth_user(self):
-        """Who is calling: a per-user key, the single --token, or nobody configured (loopback only)."""
+        """Who is calling: a client certificate (mutual TLS), a per-user key, the single --token, or nobody
+        configured (loopback only). A certificate and a key that name different users are refused."""
         hdr = self.headers.get("Authorization", "")
         key = hdr[7:].strip() if hdr.startswith("Bearer ") else ""
+        cn = peer_cn(self.connection)
+        cert_user = USERS.by_certificate(cn) if cn else None
+        if cn and cert_user is None:
+            self.auth_problem = f"client certificate {cn!r} is not mapped to an enabled user"
+            return None
         if self.token and key and secrets.compare_digest(key, self.token):
-            return LEGACY
+            return LEGACY if cert_user is None else None
         user = USERS.authenticate(key) if key else None
-        if user:
-            return user
+        if cert_user and user and user is not cert_user:
+            self.auth_problem = "the client certificate and the API key belong to different users"
+            return None
+        if cert_user or user:
+            return cert_user or user
         if not self.token and not USERS.active:
             return OPEN
         return None
@@ -2046,11 +2555,14 @@ class HTTPHandler(BaseHTTPRequestHandler):
         if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin):
             self.reply(403, error(None, -32000, "forbidden origin"))
             return False
+        self.auth_problem = None
         self.user = self.auth_user()
         if self.user is None:
             METRICS.inc("llm_mcp_auth_failures_total")
-            AUDIT.write(outcome="auth-failed", remote=self.client_address[0], path=self.path.split("?")[0][:100])
-            self.reply(401, error(None, -32000, "missing or wrong API key"), [("WWW-Authenticate", 'Bearer realm="llm-mcp"')])
+            AUDIT.write(outcome="auth-failed", remote=self.client_address[0], path=self.path.split("?")[0][:100],
+                        reason=self.auth_problem or "missing or wrong API key", cert_cn=peer_cn(self.connection))
+            self.reply(401, error(None, -32000, self.auth_problem or "missing or wrong API key"),
+                       [("WWW-Authenticate", 'Bearer realm="llm-mcp"')])
             return False
         if self.path.split("?")[0] != path:
             self.reply(404, error(None, -32000, "the MCP endpoint is /mcp"))
@@ -2202,6 +2714,12 @@ def health():
             "uptime_s": round(time.time() - STATS.started), "llm_server": _HEALTH["llm"], "worker_alive": worker,
             "model_queue": WORKER.depth() if WORKER else 0, "active_calls": active, "unavailable": sorted(ENGINE_ERRORS),
             "users": len(USERS.users) if USERS else 0, "users_file_error": USERS.error if USERS else None,
+            "policy": {"version": POLICY.version, "rules": len(POLICY.rules), "error": POLICY.error} if POLICY and POLICY.active
+            else {"version": None, "error": POLICY.error if POLICY else None},
+            "tls": TLS.status() if TLS else None,
+            "redis": None if REDIS is None else {"url": REDIS.describe(), "audit_sent": REDIS_SINK.sent,
+                                                 "audit_dropped": REDIS_SINK.dropped, "error": REDIS_SINK.last_error},
+            "audit": {"keyed": AUDIT.key is not None, "seq": AUDIT.seq},
             "tools": {k: v["sha256"] for k, v in FINGERPRINTS.items()}}
 
 
@@ -2240,6 +2758,78 @@ def drain_and_exit(grace):
     threading.Thread(target=run, daemon=True).start()
 
 
+def cert_info(path):
+    """Subject, serial and expiry of a PEM certificate (stdlib: the same decoder the ssl module uses)."""
+    d = ssl._ssl._test_decode_cert(os.path.expanduser(path))
+    subject = dict(x[0] for x in d.get("subject", ()))
+    not_after = ssl.cert_time_to_seconds(d["notAfter"])
+    return {"subject_cn": subject.get("commonName"), "serial": d.get("serialNumber"), "not_after": d["notAfter"],
+            "expires_in_days": round((not_after - time.time()) / 86400, 1)}
+
+
+def peer_cn(sock):
+    cert = sock.getpeercert() if isinstance(sock, ssl.SSLSocket) else None
+    if not cert:
+        return None
+    return dict(x[0] for x in cert.get("subject", ())).get("commonName")
+
+
+class TLSConfig:
+    """The server's TLS context, modelled on gNSI certz: certificate, key and (for mutual TLS) client CA files are
+    watched, and a new set is validated completely (the key matches the certificate, the certificate has not
+    expired, the CA loads) before it replaces the running context. A bad or half-written rotation is rejected
+    and the previous context keeps serving: there is nothing to roll back by hand. Connections already open keep
+    the context they started with."""
+
+    def __init__(self, cert, key, client_ca=None, client_auth="require"):
+        self.files = [os.path.expanduser(p) for p in (cert, key, client_ca) if p]
+        self.cert, self.key, self.client_ca, self.client_auth = (os.path.expanduser(cert), os.path.expanduser(key),
+                                                                 os.path.expanduser(client_ca) if client_ca else None, client_auth)
+        self.context, self.info, self.mtimes, self.error, self.rotations = None, None, None, None, 0
+        self.context, self.info = self.build()
+        self.mtimes = self.stamp()
+
+    def stamp(self):
+        return tuple(os.stat(p).st_mtime_ns for p in self.files)
+
+    def build(self):
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(self.cert, self.key)  # raises if the key does not belong to the certificate
+        info = cert_info(self.cert)
+        if info["expires_in_days"] <= 0:
+            raise ValueError(f"certificate expired ({info['not_after']})")
+        if self.client_ca:
+            ctx.load_verify_locations(cafile=self.client_ca)
+            ctx.verify_mode = ssl.CERT_REQUIRED if self.client_auth == "require" else ssl.CERT_OPTIONAL
+        return ctx, info
+
+    def maybe_rotate(self):
+        try:
+            mtimes = self.stamp()
+        except OSError:
+            return False
+        if mtimes == self.mtimes:
+            return False
+        self.mtimes = mtimes
+        try:
+            ctx, info = self.build()
+        except (OSError, ssl.SSLError, ValueError, KeyError) as e:
+            self.error = f"{type(e).__name__}: {e}"[:300]
+            log("TLS rotation rejected: still serving the previous certificate", error=self.error, serial=self.info["serial"])
+            AUDIT.write(outcome="tls-rotation-rejected", error=self.error, kept_serial=self.info["serial"])
+            return False
+        old = self.info["serial"]
+        self.context, self.info, self.error, self.rotations = ctx, info, None, self.rotations + 1
+        log("TLS certificate rotated", serial=info["serial"], previous=old, expires=info["not_after"])
+        AUDIT.write(outcome="tls-rotated", serial=info["serial"], previous=old, not_after=info["not_after"])
+        return True
+
+    def status(self):
+        return {**self.info, "client_auth": self.client_auth if self.client_ca else "off", "rotations": self.rotations,
+                "rotation_error": self.error}
+
+
 class Server(ThreadingHTTPServer):
     request_queue_size = 128  # the default backlog (5) makes bursts of clients wait or fail
     daemon_threads = True
@@ -2248,7 +2838,7 @@ class Server(ThreadingHTTPServer):
     def get_request(self):
         sock, addr = self.socket.accept()
         if self.tls:  # the handshake happens later, in the connection's own thread (HTTPHandler.setup)
-            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+            sock = self.tls.context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         return sock, addr
 
     def handle_error(self, request, client_address):
@@ -2268,6 +2858,8 @@ def metrics_text():
               "llm_mcp_active_calls": ("Calls in progress", st["active_calls"], {}),
               "llm_mcp_cache_estimated_megabytes": ("Estimated cache memory", round(CACHE.estimate_mb(), 1), {}),
               "llm_mcp_users": ("Users with keys", len(USERS.users), {})}
+    if TLS:
+        gauges["llm_mcp_tls_cert_expiry_days"] = ("Days until the server certificate expires", TLS.info["expires_in_days"], {})
     with STATS.lock:
         for event, n in STATS.cache.items():
             METRICS.counters[("llm_mcp_cache_events_total", (("event", event),))] = n
@@ -2297,6 +2889,7 @@ def users_main(argv):
     a = sub.add_parser("add", help="add a user and print their key (shown once)")
     a.add_argument("name")
     a.add_argument("--admin", action="store_true", help="may read /metrics and see every user's jobs and cached paths")
+    a.add_argument("--cert-cn", metavar="CN", help="also accept this user's client certificate (mutual TLS) by its Common Name")
     limits(a)
     sub.add_parser("list", help="users and their limits (never the keys)")
     sub.add_parser("remove", help="remove a user (their key stops working at once)").add_argument("name")
@@ -2306,6 +2899,7 @@ def users_main(argv):
     st.add_argument("--admin", choices=["yes", "no"])
     st.add_argument("--enabled", choices=["yes", "no"])
     st.add_argument("--clear-allow", action="store_true", help="back to the server's folders")
+    st.add_argument("--cert-cn", metavar="CN", help="client certificate Common Name ('' removes it)")
     limits(st)
     a = ap.parse_args(argv)
 
@@ -2340,6 +2934,10 @@ def users_main(argv):
                 if a.name in users:
                     sys.exit(f"llm-mcp users: {a.name} already exists (rotate gives a new key)")
                 users[a.name] = {"key_sha256": key_hash(key), "admin": a.admin, "enabled": True, "created": time.time()}
+                if a.cert_cn:
+                    if any(u.get("cert_cn") == a.cert_cn for u in users.values()):
+                        sys.exit(f"llm-mcp users: another user already has --cert-cn {a.cert_cn}")
+                    users[a.name]["cert_cn"] = a.cert_cn
                 apply_limits(users[a.name], a)
             edit_users(USERS_FILE, add)
             print(f"added {a.name}. Their key (shown only now; give it to them, it's stored only as a hash):\n\n  {key}\n")
@@ -2350,7 +2948,8 @@ def users_main(argv):
             for name, u in sorted(users.items()):
                 print(f"{name:<20} {'admin' if u.get('admin') else 'user ':<6} {'enabled' if u.get('enabled', True) else 'DISABLED':<9}"
                       f" model/h {u.get('model_per_hour', DEFAULT_MODEL_PER_HOUR):<5} calls/min {u.get('calls_per_minute', DEFAULT_CALLS_PER_MINUTE):<5}"
-                      f" waiting {u.get('max_queued', DEFAULT_USER_QUEUE):<3} folders: {', '.join(u.get('allow') or []) or '(the server’s)'}")
+                      f" waiting {u.get('max_queued', DEFAULT_USER_QUEUE):<3} folders: {', '.join(u.get('allow') or []) or '(the server’s)'}"
+                      + (f" · cert {u['cert_cn']}" if u.get("cert_cn") else ""))
         elif a.cmd in ("remove", "rotate", "set"):
             key = new_key()
 
@@ -2369,6 +2968,13 @@ def users_main(argv):
                         u["enabled"] = a.enabled == "yes"
                     if a.clear_allow:
                         u.pop("allow", None)
+                    if a.cert_cn is not None:
+                        if a.cert_cn and any(n != a.name and o.get("cert_cn") == a.cert_cn for n, o in users.items()):
+                            sys.exit(f"llm-mcp users: another user already has --cert-cn {a.cert_cn}")
+                        if a.cert_cn:
+                            u["cert_cn"] = a.cert_cn
+                        else:
+                            u.pop("cert_cn", None)
                     apply_limits(u, a)
             edit_users(USERS_FILE, change)
             print({"remove": f"removed {a.name}", "set": f"updated {a.name}",
@@ -2376,6 +2982,76 @@ def users_main(argv):
     except (OSError, ValueError) as e:
         sys.exit(f"llm-mcp users: {USERS_FILE}: {e}")
     return 0
+
+
+def policy_main(argv):
+    """llm-mcp policy validate [FILE] | check --user NAME --tool TOOL [--repo …] [--path …]: the authorization policy."""
+    ap = argparse.ArgumentParser(prog="llm-mcp policy", description=f"Authorization policy ({POLICY_FILE}, LLM_MCP_POLICY). "
+                                 "Deny by default; deny rules win over allow rules; a running server picks up a valid "
+                                 "new version within 2 s and keeps the last good one if an edit is invalid.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("validate", help="check a policy file without loading it")
+    v.add_argument("file", nargs="?", default=POLICY_FILE)
+    c = sub.add_parser("check", help="what the policy decides for one call, and which rule decides it")
+    c.add_argument("--user", required=True)
+    c.add_argument("--tool", required=True)
+    c.add_argument("--repo")
+    c.add_argument("--file")
+    c.add_argument("--db")
+    c.add_argument("--out")
+    c.add_argument("--path", action="append", dest="paths", metavar="PATH", help="a document path (repeatable)")
+    c.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "validate":
+        try:
+            with open(a.file) as f:
+                version, groups, rules = Policy.parse(json.load(f))
+        except (OSError, ValueError) as e:
+            print(f"invalid: {e}")
+            return 1
+        print(f"valid: version {version}, {len(rules)} rules ({sum(r.effect == 'deny' for r in rules)} deny), "
+              f"{len(groups)} groups")
+        return 0
+    pol = Policy(POLICY_FILE)
+    if pol.error:
+        print(f"the policy file is invalid: {pol.error}")
+        return 2
+    users = UserStore()
+    user = users.get(a.user) or User(a.user)
+    args = {k: getattr(a, k) for k in ("repo", "file", "db", "out") if getattr(a, k)}
+    if a.paths:
+        args["paths"] = a.paths
+    d = pol.decide(user, a.tool, args)
+    if a.json:
+        print(json.dumps({**d.as_dict(), "policy": pol.version}))
+    else:
+        print(f"{'ALLOW' if d.allowed else 'DENY'} ({'policy ' + pol.version if pol.version else 'no policy'}): {d.reason}")
+        for p in d.paths:
+            print(f"  path {p}")
+    return 0 if d.allowed else 3
+
+
+def audit_main(argv):
+    """llm-mcp audit verify: check the audit log's hash chain."""
+    ap = argparse.ArgumentParser(prog="llm-mcp audit", description="The audit log is a hash chain (HMAC with "
+                                 "LLM_MCP_AUDIT_KEY_FILE); verify finds the first edited, inserted or missing record.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("verify", help="check every kept audit file, oldest first")
+    v.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    r = AUDIT.verify()
+    if a.json:
+        print(json.dumps(r))
+    elif not r["files"]:
+        print(f"no audit log at {AUDIT.path}")
+    else:
+        keyed = "HMAC" if r["keyed"] else "SHA-256"
+        if r["ok"]:
+            print(f"ok: {r['records']} chained records ({keyed}), seq {r['first_seq']}–{r['last_seq']}"
+                  + (f", {r['unchained']} older unchained" if r["unchained"] else ""))
+        else:
+            print(f"BROKEN: {r['problem']} (after {r['records']} good records)")
+    return 0 if r["ok"] else 1
 
 
 def env_default(name, cast, default):
@@ -2390,9 +3066,13 @@ def env_default(name, cast, default):
 
 
 def main():
-    global WORKER, CACHE_MB, MAX_FILES, MAX_DOCUMENTS, USERS, LOG_JSON
+    global WORKER, CACHE_MB, MAX_FILES, MAX_DOCUMENTS, USERS, LOG_JSON, POLICY, TLS, REDIS
     if sys.argv[1:2] == ["users"]:
         sys.exit(users_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["policy"]:
+        sys.exit(policy_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["audit"]:
+        sys.exit(audit_main(sys.argv[2:]))
     ap = argparse.ArgumentParser(prog="llm-mcp", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("--http", type=int, metavar="PORT", default=env_default("LLM_MCP_HTTP", int, None),
@@ -2419,6 +3099,14 @@ def main():
                     help="with --http: on SIGTERM, let running calls finish for up to S seconds (default 30)  [LLM_MCP_GRACE]")
     ap.add_argument("--tls-cert", default=os.environ.get("LLM_MCP_TLS_CERT") or None, metavar="FILE",
                     help="with --http: serve HTTPS with this certificate (PEM)  [LLM_MCP_TLS_CERT]")
+    ap.add_argument("--tls-client-ca", default=os.environ.get("LLM_MCP_TLS_CLIENT_CA") or None, metavar="FILE",
+                    help="with --tls-cert: mutual TLS; accept client certificates signed by this CA and identify users by "
+                         "their certificate (llm-mcp users add NAME --cert-cn CN)  [LLM_MCP_TLS_CLIENT_CA]")
+    ap.add_argument("--tls-client-auth", choices=["require", "optional"], default=env_default("LLM_MCP_TLS_CLIENT_AUTH", str, "require"),
+                    help="with --tls-client-ca: require a client certificate, or also accept API keys alone  [LLM_MCP_TLS_CLIENT_AUTH]")
+    ap.add_argument("--redis-url", default=os.environ.get("LLM_MCP_REDIS_URL") or None, metavar="URL",
+                    help="share rate limits between instances and copy the audit log to a Redis stream; password from "
+                         "LLM_MCP_REDIS_PASSWORD_FILE  [LLM_MCP_REDIS_URL]")
     ap.add_argument("--tls-key", default=os.environ.get("LLM_MCP_TLS_KEY") or None, metavar="FILE",
                     help="the certificate's private key (PEM)  [LLM_MCP_TLS_KEY]")
     ap.add_argument("--allow-plain-http", action="store_true", default=os.environ.get("LLM_MCP_ALLOW_PLAIN_HTTP") == "1",
@@ -2468,14 +3156,30 @@ def main():
     if a.http is not None and not loopback and not a.tls_cert and not a.allow_plain_http:
         sys.exit(f"llm-mcp: refusing plain HTTP on {a.host}: keys would cross the network unencrypted. Give --tls-cert "
                  "and --tls-key, or put a TLS proxy (e.g. Caddy) in front and pass --allow-plain-http")
+    if a.tls_client_ca and not a.tls_cert:
+        sys.exit("llm-mcp: --tls-client-ca needs --tls-cert and --tls-key")
     tls = None
     if a.tls_cert:
         try:
-            tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            tls.minimum_version = ssl.TLSVersion.TLSv1_2
-            tls.load_cert_chain(os.path.expanduser(a.tls_cert), os.path.expanduser(a.tls_key))
-        except (OSError, ssl.SSLError) as e:
+            tls = TLSConfig(a.tls_cert, a.tls_key, a.tls_client_ca, a.tls_client_auth)
+        except (OSError, ssl.SSLError, ValueError, KeyError) as e:
             sys.exit(f"llm-mcp: cannot use the TLS certificate / key: {e}")
+    TLS = tls
+    POLICY = Policy()
+    if POLICY.error:
+        log(f"warning: policy file invalid and no earlier version to keep: {POLICY.error}; calls are refused until it is fixed")
+        POLICY.rules, POLICY.version = [], "invalid"
+    if a.redis_url:
+        try:
+            pw_file = os.environ.get("LLM_MCP_REDIS_PASSWORD_FILE")
+            REDIS = Redis(a.redis_url, password=read_secret(pw_file).decode() if pw_file else None,
+                          ca=os.environ.get("LLM_MCP_REDIS_CA") or None)
+            REDIS.call("PING")
+            log(f"Redis: {REDIS.describe()} (shared rate limits, audit stream)")
+        except (ValueError, OSError) as e:
+            sys.exit(f"llm-mcp: --redis-url: {e}")
+        except RedisError as e:
+            log(f"warning: Redis {REDIS.describe()} unreachable ({e}); rate limits stay per instance until it answers")
     allow = a.allow or [d for d in os.environ.get("LLM_MCP_ALLOW", "").split(":") if d]
     CACHE_MB, MAX_FILES, MAX_DOCUMENTS = max(0.01, a.cache_mb), max(1, a.max_files), max(1, a.max_documents)
     Paths.allow = [os.path.realpath(os.path.expanduser(d)) for d in allow]
@@ -2491,6 +3195,16 @@ def main():
     except (OSError, sqlite3.Error) as e:  # background jobs unavailable; everything else still works
         log("background jobs are unavailable", error=str(e), path=JOBS.path)
         JOBS.db = None
+
+    def watch_tls():  # certificate rotation: checked every 5 s
+        while True:
+            time.sleep(5)
+            try:
+                TLS.maybe_rotate()
+            except Exception as e:  # noqa: BLE001 - never let the watcher die
+                log("TLS watcher failed", error=f"{type(e).__name__}: {e}")
+    if TLS:
+        threading.Thread(target=watch_tls, name="tls-rotation", daemon=True).start()
 
     def maintenance():
         while True:
@@ -2510,7 +3224,8 @@ def main():
             sys.exit(f"llm-mcp: cannot listen on {a.host}:{a.http}: {e.strerror}")
         log(f"auth: {f'{len(USERS.users)} user key(s)' if USERS.active else ''}{' + ' if USERS.active and token else ''}"
             f"{'token' if token else ''}{'none (loopback only)' if not token and not USERS.active else ''} · "
-            f"{'TLS' if tls else 'plain HTTP'} · allowed paths: {', '.join(Paths.allow) or 'all'} · "
+            f"{('mutual TLS' if tls.client_ca else 'TLS') if tls else 'plain HTTP'} · "
+            f"policy {POLICY.version if POLICY.active else 'none'} · allowed paths: {', '.join(Paths.allow) or 'all'} · "
             f"stall {WORKER.stall:.0f} s · cache {CACHE_MB:.0f} MB · LLM server {'up' if server_models()['server'] else 'DOWN'}")
         signal.signal(signal.SIGTERM, lambda *_: drain_and_exit(a.grace))
         signal.signal(signal.SIGINT, lambda *_: drain_and_exit(a.grace))

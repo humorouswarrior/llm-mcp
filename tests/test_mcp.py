@@ -941,7 +941,7 @@ class Deploy(unittest.TestCase):
         p, port = self.start("--token", "tok")
         code, h = get_json(f"http://127.0.0.1:{port}/health")
         self.assertEqual(code, 200)
-        self.assertEqual((h["status"], h["version"], h["worker_alive"], h["active_calls"]), ("ok", "1.2.0", True, 0))
+        self.assertEqual((h["status"], h["version"], h["worker_alive"], h["active_calls"]), ("ok", "1.3.0", True, 0))
         self.assertIn("llm_server", h)
         self.assertEqual(http_call(f"http://127.0.0.1:{port}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 401)
 
@@ -1282,7 +1282,7 @@ class Stage1(unittest.TestCase):
         buckets = [l for l in body.splitlines() if l.startswith('llm_mcp_call_duration_seconds_bucket') and 'tool="codebase_search"' in l]
         values = [float(l.rsplit(" ", 1)[1]) for l in buckets]
         self.assertEqual(values, sorted(values))  # cumulative
-        self.assertIn('llm_mcp_build_info{version="1.2.0"} 1', body)
+        self.assertIn('llm_mcp_build_info{version="1.3.0"} 1', body)
         p.terminate()
         p.wait(10)
         logs = [json.loads(l) for l in p.stderr.read().decode().splitlines() if l.strip()]

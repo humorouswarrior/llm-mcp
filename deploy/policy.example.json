@@ -1,0 +1,26 @@
+{
+  "version": "2026-12-08.1",
+  "description": "Example authorization policy for llm-mcp. Copy to ~/.config/llm-mcp/policy.json (LLM_MCP_POLICY), change the version with every edit, check it with: llm-mcp policy validate. Deny by default; any matching deny rule wins over every allow rule.",
+  "groups": {
+    "admins": ["vaibhav"],
+    "developers": ["alice", "bob"],
+    "analysts": ["carol"]
+  },
+  "rules": [
+    {"id": "admins-everything", "effect": "allow", "principals": ["group:admins"], "tools": ["*"],
+     "description": "Operators may use every tool."},
+    {"id": "developers-code", "effect": "allow", "principals": ["group:developers"],
+     "tools": ["codebase_*", "explain_changes", "commit_message"], "paths": ["~/code/**"],
+     "description": "Code tools, only on repositories under ~/code."},
+    {"id": "analysts-documents", "effect": "allow", "principals": ["group:analysts"],
+     "tools": ["documents_*"], "paths": ["~/shared/reports/**"]},
+    {"id": "everyone-builders", "effect": "allow", "principals": ["*"],
+     "tools": ["regex_build", "llm_status", "job_*"],
+     "description": "Tools that touch no files, and each user's own background jobs."},
+    {"id": "everyone-sql", "effect": "allow", "principals": ["*"], "tools": ["sql_build"], "paths": ["~/data/**"],
+     "description": "SQL from a schema, or run read-only on databases under ~/data only."},
+    {"id": "never-secrets", "effect": "deny", "principals": ["*"], "tools": ["*"],
+     "paths": ["**/.ssh/**", "**/.gnupg/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/.env", "**/secrets/**"],
+     "description": "No tool may read key material or secrets, whoever asks and whatever an allow rule says."}
+  ]
+}
