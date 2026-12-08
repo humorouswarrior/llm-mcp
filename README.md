@@ -79,6 +79,12 @@ llm-mcp --check                                      # everything loads? LLM ser
 deploy/install.sh install --allow ~/code             # or: an always-on service with a token (DEPLOY.md)
 ```
 
+Or run the published image (every push to `main` that passes the checks and the vulnerability scan):
+
+```bash
+docker pull ghcr.io/humorouswarrior/llm-mcp:latest     # then see DEPLOY.md, "Option C", for the volumes and settings
+```
+
 ---
 
 ## Scale and speed, measured
