@@ -79,6 +79,20 @@ copied to the Redis stream `llm-mcp:audit` from a background thread, so a slow o
 - Size limits on messages, files scanned and documents per call; a stall timeout for model calls that stop making
   progress.
 
+## The public demo and playground
+
+`LLM_MCP_PUBLIC_DEMO=1` lets callers without a key in, each as their own non-admin user, `public-<hash of their
+address>`. The address is the last `X-Forwarded-For` entry, the one the TLS proxy appends. Each of these users has
+small limits (`LLM_MCP_PUBLIC_MODEL_PER_HOUR`, default 20; `LLM_MCP_PUBLIC_CALLS_PER_MINUTE`, default 20; two queued
+calls). They are in the built-in policy group **`group:public`**, so the policy decides exactly what they may call. On
+a network address the server **refuses to start in this mode without a policy file**. The hosted playground's policy
+allows only `regex_build`, `sql_build`, `commit_message` (from a pasted diff) and `llm_status`, with no server paths.
+Browsers are accepted only from the origins in `LLM_MCP_ALLOWED_ORIGINS` (or from the server's own page).
+
+`LLM_MCP_PLAYGROUND=1` also serves [`playground/index.html`](playground/index.html) at `/`. The page is
+same-origin with `/mcp`, has a strict Content-Security-Policy (no other origins, no framing), and builds every result
+with `textContent`, so model output can't inject markup.
+
 ## Transport and deployment hardening
 
 - Refuses plain HTTP on any non-loopback address unless TLS is configured (or a TLS proxy is declared); TLS 1.2 or

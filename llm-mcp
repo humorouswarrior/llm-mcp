@@ -257,6 +257,9 @@ PUBLIC_DEMO = os.environ.get("LLM_MCP_PUBLIC_DEMO", "").lower() in ("1", "true",
 ALLOWED_ORIGINS = {o.strip() for o in os.environ.get("LLM_MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()}
 PUBLIC_LIMITS = (int(os.environ.get("LLM_MCP_PUBLIC_MODEL_PER_HOUR", 20)), int(os.environ.get("LLM_MCP_PUBLIC_CALLS_PER_MINUTE", 20)))
 _PUBLIC_USERS, _PUBLIC_LOCK = {}, threading.Lock()
+# LLM_MCP_PLAYGROUND=1: also serve playground/index.html at / (a web page that calls the tools through /mcp)
+PLAYGROUND = os.environ.get("LLM_MCP_PLAYGROUND", "").lower() in ("1", "true", "yes")
+PLAYGROUND_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "playground", "index.html")
 
 
 def public_user(headers, peer):
@@ -603,7 +606,7 @@ class Rule:
             if not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v):
                 raise PolicyError(f"rule {rid}: {field} must be a non-empty list of strings")
         for pr in d["principals"]:
-            if pr.startswith("group:") and pr[6:] not in groups:
+            if pr.startswith("group:") and pr[6:] not in groups and pr != "group:public":
                 raise PolicyError(f"rule {rid}: unknown group {pr[6:]!r}")
         unknown_tools = [t for t in d["tools"] if not any(fnmatch.fnmatchcase(n, t) for n in TOOL_BY_NAME)]
         if unknown_tools:
@@ -732,6 +735,8 @@ class Policy:
         if not self.active:
             return Decision(True, None, "no policy file: every authenticated user may call every tool", paths)
         groups = {g for g, members in self.groups.items() if user.name in members}
+        if _PUBLIC_USERS.get(user.name) is user:  # anonymous public-demo visitors: the built-in group "public"
+            groups.add("public")
         for r in self.rules:
             if r.effect == "deny" and r.applies(user, groups, tool, paths):
                 return Decision(False, r.id, f"rule {r.id} denies {tool}", paths)
@@ -2681,6 +2686,20 @@ class HTTPHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # no server-initiated stream: everything arrives on the POST responses
         route = self.path.split("?")[0]
+        if route in ("/", "/index.html") and PLAYGROUND:  # the playground page; it calls the tools through /mcp
+            with open(PLAYGROUND_FILE, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))),
+                         ("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                         ("Referrer-Policy", "no-referrer"),
+                         ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                                                     "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                                                     "frame-ancestors 'none'")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if route == "/health":  # for systemd, Docker and monitoring; reveals no data
             h = health()
             return self.reply(200 if h["status"] == "ok" else 503, h)
@@ -3279,6 +3298,9 @@ def main():
     if POLICY.error:
         log(f"warning: policy file invalid and no earlier version to keep: {POLICY.error}; calls are refused until it is fixed")
         POLICY.rules, POLICY.version = [], "invalid"
+    if PUBLIC_DEMO and a.http is not None and not loopback and not POLICY.active:
+        sys.exit("llm-mcp: a public demo on a network address needs a policy file that limits what anonymous visitors "
+                 "(group:public) may call: without one they could call every tool (see SECURITY.md)")
     if a.redis_url:
         try:
             pw_file = os.environ.get("LLM_MCP_REDIS_PASSWORD_FILE")

@@ -82,6 +82,11 @@ Or run the published image (every push to `main` that passes the checks and the 
 docker pull ghcr.io/humorouswarrior/llm-mcp:latest     # then see DEPLOY.md, "Option C", for the volumes and settings
 ```
 
+A web page that calls three of the tools (SQL, regex and commit messages) through `/mcp`, with a Local GPU / Cloud
+switch, is in [`playground/`](playground/index.html). Run it with `LLM_MCP_PLAYGROUND=1 llm-mcp --http 8000` and open
+http://127.0.0.1:8000/. Every model tool takes `backend: "local" | "cloud"`. The cloud is any OpenAI-compatible API
+(`LLM_CLOUD_KEY_FILE`; by default Groq's free tier), and its rate limits are waited out instead of failing.
+
 ---
 
 ## Scale and speed, measured

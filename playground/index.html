@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM tools playground · llm-mcp</title>
+<meta name="description" content="Plain English to verified SQL, regular expressions and commit messages, live through an MCP server.">
+<style>
+:root {
+  --bg: #f6f4ef; --raised: #fffdf9; --sunken: #efece5; --ink: #1d1b18; --muted: #6f6a61; --line: #e2ddd3;
+  --accent: #0b6e69; --accent-soft: #e3f1ee; --bad: #b2432f; --bad-soft: #f8e7e2; --code: #f1eee7;
+  --sans: system-ui, "Noto Sans", "Segoe UI", sans-serif; --mono: ui-monospace, "JetBrains Mono", "Noto Sans Mono", monospace;
+  --shadow: 0 1px 2px rgba(30, 25, 15, .06), 0 4px 14px rgba(30, 25, 15, .05);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #141311; --raised: #1c1a17; --sunken: #23201c; --ink: #ece8e1; --muted: #a39d92; --line: #2f2b26;
+          --accent: #6cc7b5; --accent-soft: #19302c; --bad: #ec8b76; --bad-soft: #3a211b; --code: #23201c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 920px; margin: 0 auto; padding: 36px 22px 60px; }
+header h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -.01em; }
+header p { margin: 0; color: var(--muted); max-width: 680px; }
+.bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin: 26px 0 14px; }
+.tabs, .seg { display: inline-flex; background: var(--sunken); border-radius: 10px; padding: 3px; box-shadow: inset 0 0 0 1px var(--line); }
+.tabs button, .seg button { border: 0; background: transparent; color: var(--muted); font: 500 14px var(--sans); padding: 7px 14px; border-radius: 8px; cursor: pointer; }
+.tabs button.on, .seg button.on { background: var(--raised); color: var(--ink); box-shadow: 0 0 0 1px var(--line), var(--shadow); }
+.seg button:disabled { opacity: .45; cursor: not-allowed; }
+.runs { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+label { display: block; font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+label .opt { font-weight: 400; color: var(--muted); }
+textarea, input[type=text], select { width: 100%; font: 14px var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
+textarea { font-family: var(--mono); font-size: 13px; resize: vertical; }
+textarea:focus, input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.row { display: grid; gap: 14px; margin-bottom: 14px; }
+.two { grid-template-columns: 1fr 1fr; }
+.q-row { grid-template-columns: 1fr 260px; }
+@media (max-width: 680px) { .two, .q-row { grid-template-columns: 1fr; } }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chips button { border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 99px; padding: 3px 11px; font: 13px var(--sans); cursor: pointer; }
+.chips button:hover { color: var(--ink); border-color: var(--muted); }
+.actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.btn { border: 1px solid var(--line); background: var(--raised); color: var(--ink); font: 600 14px var(--sans); border-radius: 9px; padding: 9px 16px; cursor: pointer; }
+.btn.solid { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.cb { display: inline-flex; gap: 6px; align-items: center; font-weight: 400; margin: 0; font-size: 14px; }
+.status { font-size: 13px; color: var(--muted); display: inline-flex; align-items: center; gap: 8px; }
+.spin { width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: s 1s linear infinite; }
+@keyframes s { to { transform: rotate(360deg); } }
+.result { margin-top: 18px; }
+.result:empty { display: none; }
+.verdict { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; padding: 3px 10px; border-radius: 99px; }
+.verdict.ok { background: var(--accent-soft); color: var(--accent); }
+.verdict.bad { background: var(--bad-soft); color: var(--bad); }
+.meta { color: var(--muted); font-size: 13px; margin-left: 8px; font-family: var(--mono); }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow: auto; font: 13.5px/1.5 var(--mono); margin: 12px 0; white-space: pre-wrap; word-break: break-word; }
+.explain { margin: 0 0 10px; }
+ul.checks { list-style: none; padding: 0; margin: 8px 0 0; font-size: 14px; }
+ul.checks li { padding: 3px 0; }
+ul.checks .y { color: var(--accent); font-weight: 700; margin-right: 6px; }
+ul.checks .n { color: var(--bad); font-weight: 700; margin-right: 6px; }
+ul.checks .d { color: var(--muted); }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin-top: 8px; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+td code { font-family: var(--mono); }
+.error { background: var(--bad-soft); color: var(--bad); border-radius: 10px; padding: 12px 14px; font-size: 14px; }
+footer { margin-top: 28px; color: var(--muted); font-size: 13px; }
+footer a { color: var(--accent); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>LLM tools playground</h1>
+    <p>Plain English in; SQL, a regular expression or a commit message out. Each answer is checked before you see it: the SQL is run on sample data, the regex is tested against strings written separately from it, and the commit message is written from the diff alone. Everything goes through <b>llm-mcp</b>, the same MCP server an AI assistant would call.</p>
+  </header>
+
+  <div class="bar">
+    <div class="tabs" role="tablist">
+      <button class="on" data-tab="sql" role="tab">SQL query</button>
+      <button data-tab="regex" role="tab">Regex</button>
+      <button data-tab="commit" role="tab">Commit message</button>
+    </div>
+    <div class="runs"><span>Runs on</span>
+      <div class="seg" id="backend" role="radiogroup" aria-label="Where the model runs">
+        <button data-b="local" role="radio">Local GPU</button><button data-b="cloud" role="radio">Cloud</button>
+      </div>
+    </div>
+  </div>
+
+  <section class="card" id="tab-sql">
+    <form id="f-sql">
+      <div class="row q-row">
+        <div><label for="sql-q">What do you want to know?</label>
+          <input type="text" id="sql-q" maxlength="2000" placeholder="e.g. the 5 customers who spent the most in 2025" required>
+          <div class="chips" id="sql-ex"></div></div>
+        <div><label for="sql-dialect">Dialect</label>
+          <select id="sql-dialect"><option value="sqlite">SQLite (verified by running it)</option><option value="postgres">PostgreSQL (written, not run)</option><option value="mysql">MySQL (written, not run)</option></select></div>
+      </div>
+      <div class="row">
+        <div><label for="sql-schema">Tables <span class="opt">(CREATE TABLE statements; sample data is generated from them)</span></label>
+          <textarea id="sql-schema" rows="8" maxlength="50000" spellcheck="false"></textarea></div>
+      </div>
+      <div class="actions"><button class="btn solid" type="submit">Write the query</button><span class="status" data-status></span></div>
+    </form>
+    <div class="result" id="r-sql" aria-live="polite"></div>
+  </section>
+
+  <section class="card hidden" id="tab-regex">
+    <form id="f-regex">
+      <div class="row">
+        <div><label for="re-d">What should it match?</label>
+          <input type="text" id="re-d" maxlength="1000" placeholder="e.g. a UK postcode" required>
+          <div class="chips" id="re-ex"></div></div>
+      </div>
+      <div class="row two">
+        <div><label for="re-y">Must match <span class="opt">(one per line, optional)</span></label><textarea id="re-y" rows="4" spellcheck="false"></textarea></div>
+        <div><label for="re-n">Must not match <span class="opt">(one per line, optional)</span></label><textarea id="re-n" rows="4" spellcheck="false"></textarea></div>
+      </div>
+      <div class="actions"><button class="btn solid" type="submit">Build the regex</button><span class="status" data-status></span></div>
+    </form>
+    <div class="result" id="r-regex" aria-live="polite"></div>
+  </section>
+
+  <section class="card hidden" id="tab-commit">
+    <form id="f-commit">
+      <div class="row">
+        <div><label for="c-diff">A diff <span class="opt">(the output of <code>git diff</code>)</span></label>
+          <textarea id="c-diff" rows="12" maxlength="200000" spellcheck="false" placeholder="diff --git a/app.py b/app.py&#10;…" required></textarea>
+          <div class="chips"><button type="button" id="c-sample">Load a sample diff</button></div></div>
+      </div>
+      <div class="row two">
+        <div><label for="c-hint">Why was it changed? <span class="opt">(optional context the diff can't show)</span></label><input type="text" id="c-hint" maxlength="500"></div>
+        <div style="align-self:end"><label class="cb"><input type="checkbox" id="c-body"> Also write a short body</label></div>
+      </div>
+      <div class="actions"><button class="btn solid" type="submit">Write the message</button><span class="status" data-status></span></div>
+    </form>
+    <div class="result" id="r-commit" aria-live="polite"></div>
+  </section>
+
+  <footer>
+    <span id="limits">Free demo: a few requests per visitor per hour.</span>
+    Source and docs: <a href="https://github.com/humorouswarrior/llm-mcp">github.com/humorouswarrior/llm-mcp</a>.
+    Nothing you type is stored beyond the request.
+  </footer>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === "class" ? e.className = v : e.setAttribute(k, v);
+  for (const k of kids.flat()) if (k != null) e.append(k);
+  return e;
+}
+
+// ── a minimal MCP client (Streamable HTTP) ─────────────────────────────────
+const MCP = { sid: null, id: 0, status: null };
+async function post(body) {
+  const r = await fetch("/mcp", { method: "POST", body: JSON.stringify(body), headers: {
+    "Content-Type": "application/json", "Accept": "application/json, text/event-stream", ...(MCP.sid ? { "Mcp-Session-Id": MCP.sid } : {}) } });
+  return r;
+}
+async function connect() {
+  MCP.sid = null;
+  const r = await post({ jsonrpc: "2.0", id: ++MCP.id, method: "initialize",
+                         params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "playground", version: "1" } } });
+  if (!r.ok) throw new Error(`the server refused the connection (${r.status})`);
+  MCP.sid = r.headers.get("Mcp-Session-Id");
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+}
+async function callTool(name, args, onProgress, retried) {
+  if (!MCP.sid) await connect();
+  const id = ++MCP.id;
+  const r = await post({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, _meta: { progressToken: "p" + id } } });
+  if (r.status === 404 && !retried) { MCP.sid = null; return callTool(name, args, onProgress, true); }  // session expired
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || `${r.status} ${r.statusText}`); }
+  if (!(r.headers.get("Content-Type") || "").includes("event-stream")) return unwrap(await r.json());
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const line = chunk.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) continue;
+      const msg = JSON.parse(line.slice(6));
+      if (msg.method === "notifications/progress") onProgress && onProgress(msg.params.message || "working…");
+      else if (msg.id === id) return unwrap(msg);
+    }
+  }
+  throw new Error("the connection closed before the answer arrived");
+}
+function unwrap(msg) {
+  if (msg.error) throw new Error(msg.error.message);
+  const res = msg.result;
+  if (res.isError) throw new Error((res.content || []).map((c) => c.text).join("\n") || "the tool failed");
+  return res.structuredContent || {};
+}
+
+// ── where it runs ──────────────────────────────────────────────────────────
+let BACKENDS = { local: false, cloud: true, cloud_model: "" };
+const pick = () => localStorage.getItem("pg-backend");
+function backend() {
+  const want = pick() || (BACKENDS.default === "local" && BACKENDS.local ? "local" : "cloud");
+  return want === "local" && BACKENDS.local ? "local" : BACKENDS.cloud ? "cloud" : "local";
+}
+function renderBackend() {
+  for (const b of $("#backend").children) {
+    b.classList.toggle("on", b.dataset.b === backend());
+    b.setAttribute("aria-checked", b.dataset.b === backend());
+    b.disabled = !BACKENDS[b.dataset.b];
+    b.title = b.dataset.b === "local" ? (BACKENDS.local ? "A llama.cpp server on the same machine" : "No local GPU server is attached to this demo") : (BACKENDS.cloud_model || "");
+  }
+}
+$("#backend").onclick = (e) => { const b = e.target.closest("button"); if (b && !b.disabled) { localStorage.setItem("pg-backend", b.dataset.b); renderBackend(); } };
+
+// ── tabs ───────────────────────────────────────────────────────────────────
+document.querySelector(".tabs").onclick = (e) => {
+  const t = e.target.closest("button"); if (!t) return;
+  for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("on", b === t);
+  for (const s of ["sql", "regex", "commit"]) $("#tab-" + s).classList.toggle("hidden", s !== t.dataset.tab);
+};
+
+// ── shared form handling ───────────────────────────────────────────────────
+async function run(form, out, name, args, render) {
+  const btn = form.querySelector("button[type=submit]"), st = form.querySelector("[data-status]");
+  btn.disabled = true; out.replaceChildren();
+  const t0 = Date.now();
+  st.replaceChildren(el("span", { class: "spin" }), el("span", {}, "starting…"));
+  const msg = (m) => st.lastChild.textContent = m;
+  const tick = setInterval(() => st.dataset.t = Math.round((Date.now() - t0) / 1000), 1000);
+  try {
+    const res = await callTool(name, { ...args, backend: backend() }, msg);
+    out.replaceChildren(...render(res, ((Date.now() - t0) / 1000).toFixed(1)));
+  } catch (e) {
+    out.replaceChildren(el("div", { class: "error" }, e.message));
+  } finally {
+    clearInterval(tick); btn.disabled = false; st.replaceChildren();
+  }
+}
+const verdict = (ok, yes, no) => el("span", { class: "verdict " + (ok ? "ok" : "bad") }, ok ? "✓ " + yes : "✗ " + no);
+const meta = (res, secs) => el("span", { class: "meta" }, `${res.model || ""} · ${secs} s`);
+
+// ── SQL ────────────────────────────────────────────────────────────────────
+$("#sql-schema").value = `CREATE TABLE customers (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, joined DATE
+);
+CREATE TABLE orders (
+  id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id),
+  placed DATE, status TEXT, total REAL
+);`;
+for (const q of ["the 5 customers who spent the most", "monthly revenue in 2025, newest first", "customers with no orders", "the average order value per city"])
+  $("#sql-ex").append(el("button", { type: "button" }, q));
+$("#sql-ex").onclick = (e) => { const b = e.target.closest("button"); if (b) $("#sql-q").value = b.textContent; };
+$("#f-sql").onsubmit = (e) => {
+  e.preventDefault();
+  run(e.target, $("#r-sql"), "sql_build", { question: $("#sql-q").value.trim(), schema: $("#sql-schema").value, dialect: $("#sql-dialect").value },
+    (r, secs) => [verdict(r.verified, "Verified", "Not verified"), meta(r, secs), el("pre", {}, r.sql || ""),
+      r.explanation ? el("p", { class: "explain" }, r.explanation) : null,
+      el("ul", { class: "checks" }, (r.checks || []).map((c) => el("li", {}, el("span", { class: c.ok ? "y" : "n" }, c.ok ? "✓" : "✗"), c.check,
+        c.detail ? el("span", { class: "d" }, ` (${c.detail})`) : null)))]);
+};
+
+// ── regex ──────────────────────────────────────────────────────────────────
+const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 30);
+for (const [d, y, n] of [["a UK postcode", "SW1A 1AA\nEC1A 1BB", "12345\nSW1A"], ["an ISO date like 2026-10-26", "2026-10-26", "26/10/2026\n2026-13-01"],
+                         ["an IPv4 address", "192.168.1.10\n8.8.8.8", "256.1.1.1\n1.2.3"], ["a hex colour like #0b6e69 or #fff", "#0b6e69\n#FFF", "0b6e69\n#12345"]])
+  $("#re-ex").append(el("button", { type: "button", "data-y": y, "data-n": n }, d));
+$("#re-ex").onclick = (e) => { const b = e.target.closest("button"); if (b) { $("#re-d").value = b.textContent; $("#re-y").value = b.dataset.y; $("#re-n").value = b.dataset.n; } };
+$("#f-regex").onsubmit = (e) => {
+  e.preventDefault();
+  run(e.target, $("#r-regex"), "regex_build", { description: $("#re-d").value.trim(), match: lines($("#re-y").value), no_match: lines($("#re-n").value) },
+    (r, secs) => {
+      const tests = r.tests || [], ok = tests.filter((t) => t.matches === t.should_match).length;
+      return [verdict(r.verified, `Verified: ${ok}/${tests.length} test strings`, `${ok}/${tests.length} test strings pass`), meta(r, secs),
+        el("pre", {}, r.pattern || ""), r.explanation ? el("p", { class: "explain" }, r.explanation) : null,
+        el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "Test string"), el("th", {}, "Should match"), el("th", {}, "Matches"), el("th", {}, "Written by"))),
+          el("tbody", {}, tests.map((t) => el("tr", {}, el("td", {}, el("code", {}, t.text)), el("td", {}, t.should_match ? "yes" : "no"),
+            el("td", {}, el("span", { class: t.matches === t.should_match ? "y" : "n" }, t.matches ? "yes" : "no")),
+            el("td", {}, t.source === "you" ? "you" : "the model, before the pattern")))))];
+    });
+};
+
+// ── commit message ─────────────────────────────────────────────────────────
+$("#c-sample").onclick = () => { $("#c-diff").value = `diff --git a/shop/cart.py b/shop/cart.py
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -1,9 +1,17 @@
++FREE_SHIPPING_OVER = 50.0
++SHIPPING_FEE = 4.99
++
++
+ class Cart:
+     def __init__(self):
+         self.items = []
+ 
+     def add(self, name, price, qty=1):
++        if qty < 1:
++            raise ValueError("quantity must be at least 1")
+         self.items.append((name, price, qty))
+ 
+     def total(self):
+-        return sum(p * q for _, p, q in self.items)
++        subtotal = sum(p * q for _, p, q in self.items)
++        shipping = 0 if subtotal >= FREE_SHIPPING_OVER or not self.items else SHIPPING_FEE
++        return round(subtotal + shipping, 2)
+ `; };
+$("#f-commit").onsubmit = (e) => {
+  e.preventDefault();
+  const d = $("#c-diff").value;
+  run(e.target, $("#r-commit"), "commit_message", { diff: d.endsWith("\n") ? d : d + "\n", body: $("#c-body").checked, hint: $("#c-hint").value.trim() || undefined },
+    (r, secs) => [verdict(r.conventional !== false, "Conventional Commits format", "Not in Conventional Commits format"), meta(r, secs), el("pre", {}, r.message || r.subject || "")]);
+};
+
+// ── start ──────────────────────────────────────────────────────────────────
+(async () => {
+  renderBackend();
+  try {
+    const st = await callTool("llm_status", {});
+    BACKENDS = { ...BACKENDS, ...(st.backends || {}), local: !!(st.backends ? st.backends.local : st.llm_server) };
+    const you = st.you || {};
+    if (you.model_calls_per_hour) $("#limits").textContent = `Free demo: ${you.model_calls_per_hour} requests per visitor per hour.`;
+  } catch (e) { /* the forms still work; errors show on use */ }
+  renderBackend();
+})();
+</script>
+</body>
+</html>

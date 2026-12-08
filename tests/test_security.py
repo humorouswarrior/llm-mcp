@@ -558,6 +558,40 @@ class PublicDemo(Base):
         self.assertEqual(call("198.51.100.3", 5, origin="https://tools.example.org")[0], 200)
         self.assertEqual(call("198.51.100.3", 6, origin="https://evil.example.com")[0], 403)
 
+    def test_public_demo_on_the_network_needs_a_policy(self):
+        self.add_user("alice")
+        r = run("--http", str(T.free_port()), "--host", "0.0.0.0", "--allow-plain-http",
+                env={**self.env, "LLM_MCP_PUBLIC_DEMO": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("group:public", r.stderr)
+
+    def test_policy_group_public_covers_only_anonymous_visitors(self):
+        self.write_policy({"version": "demo", "groups": {},
+                           "rules": [{"id": "public-tools", "effect": "allow", "principals": ["group:public"],
+                                      "tools": ["llm_status", "regex_build"], "paths": [self.dir + "/**"]},
+                                     {"id": "alice", "effect": "allow", "principals": ["alice"], "tools": ["*"]}]})
+        key = self.add_user("alice")
+        _, base = self.server(env={"LLM_MCP_PUBLIC_DEMO": "1"})
+        time.sleep(1)
+        anon = {"X-Forwarded-For": "198.51.100.9"}
+        code, _, h = T.http_call(base + "/mcp", {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}, None, None, headers=anon)
+        self.assertEqual(code, 200)
+        sid = h["Mcp-Session-Id"]
+
+        def anon_call(name, args, rid):
+            code, ev, _ = T.http_call(base + "/mcp", {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                                                      "params": {"name": name, "arguments": args}}, sid, None, headers=anon)
+            return (ev[-1] if isinstance(ev, list) else ev)["result"]
+        self.assertFalse(anon_call("llm_status", {}, 1).get("isError"))
+        res = anon_call("codebase_overview", {"repo": T.REPO}, 2)
+        self.assertTrue(res["isError"])
+        self.assertIn("deny by default", json.dumps(res))
+        res = anon_call("regex_build", {"description": "x", "db": "/etc/passwd"}, 3)  # a path outside the rule's paths
+        self.assertTrue(res["isError"])
+        ksid = T.http_session(base + "/mcp", key)
+        self.assertFalse(self.call(base, key, ksid, "codebase_overview", {"repo": T.REPO}).get("isError"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

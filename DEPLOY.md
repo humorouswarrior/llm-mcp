@@ -325,6 +325,12 @@ Every option is a flag and an environment variable. Flags win over variables, an
 | | `LLM_HOST`, `LLM_PORT` | 127.0.0.1, 8080 | where llama-server is |
 | | `LLM_MCP_DATA` | `~/.local/share/llm-mcp` | generated docs, the audit log, the jobs database |
 | | `LLM_MCP_AUDIT`, `LLM_MCP_AUDIT_MAX_BYTES` | `$LLM_MCP_DATA/audit.log`, 10 MB | audit log location and rotation size |
+| | `LLM_BACKEND` | `local` | the default model backend, `local` (llama-server) or `cloud`; each call can override it with `backend` |
+| | `LLM_CLOUD_URL`, `LLM_CLOUD_MODEL`, `LLM_CLOUD_KEY_FILE` | Groq, `openai/gpt-oss-120b`, none | the cloud backend: an OpenAI-compatible API, its model, and a file holding its key |
+| | `LLM_MCP_PUBLIC_DEMO` | off | let callers without a key in as limited `group:public` users (needs a policy on a network address; see SECURITY.md) |
+| | `LLM_MCP_PUBLIC_MODEL_PER_HOUR`, `LLM_MCP_PUBLIC_CALLS_PER_MINUTE` | 20, 20 | those users' limits |
+| | `LLM_MCP_ALLOWED_ORIGINS` | none | browser origins allowed besides loopback (comma-separated) |
+| | `LLM_MCP_PLAYGROUND` | off | also serve the playground page at `/` |
 | | `CODEGUIDE_CACHE`, `DOCCHAT_CACHE` | `~/.cache/codeguide`, `~/.cache/docchat` | the tools' caches (shared with the command-line tools) |
 
 A bad value fails at start with the reason, e.g. `LLM_MCP_HTTP='8x' is not a valid int`, so systemd shows it in `status`.

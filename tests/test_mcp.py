@@ -886,10 +886,10 @@ class Robustness(unittest.TestCase):
             p.wait(10)
 
 
-def http_call(url, body, sid=None, token=None, timeout=60):
+def http_call(url, body, sid=None, token=None, timeout=60, headers=None):
     """(status, parsed body or SSE events, headers) for one POST to a Streamable HTTP server."""
     h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-         **({"Mcp-Session-Id": sid} if sid else {}), **({"Authorization": f"Bearer {token}"} if token else {})}
+         **({"Mcp-Session-Id": sid} if sid else {}), **({"Authorization": f"Bearer {token}"} if token else {}), **(headers or {})}
     req = urllib.request.Request(url, json.dumps(body).encode(), h)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
