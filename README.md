@@ -2,7 +2,7 @@
 
 # MCP server for the local tools: `llm-mcp`
 
-[![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![Docs](https://img.shields.io/badge/docs-humorouswarrior.github.io%2Fllm--mcp-e0a85a)](https://humorouswarrior.github.io/llm-mcp/) [![Image](https://img.shields.io/badge/image-ghcr.io%2Fhumorouswarrior%2Fllm--mcp-025579)](https://github.com/humorouswarrior/llm-mcp/pkgs/container/llm-mcp) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CI](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/llm-mcp/actions/workflows/ci.yml) [![Live demo](https://img.shields.io/badge/live%20demo-try%20it-e0a85a)](https://tools.130-210-42-157.sslip.io/) [![Security: gNSI-style](https://img.shields.io/badge/security-mTLS%20·%20authz%20·%20audit%20chain-0b6e69)](SECURITY.md) [![Docs](https://img.shields.io/badge/docs-humorouswarrior.github.io%2Fllm--mcp-e0a85a)](https://humorouswarrior.github.io/llm-mcp/) [![Image](https://img.shields.io/badge/image-ghcr.io%2Fhumorouswarrior%2Fllm--mcp-025579)](https://github.com/humorouswarrior/llm-mcp/pkgs/container/llm-mcp) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 > **TL;DR**
 >
@@ -10,6 +10,8 @@
 > - **Why trust it:** every answer carries its verification: citations checked against the code or document, SQL compiled, run and cross-checked, regexes run against test strings.
 > - **Security:** mutual TLS with live certificate rotation, a deny-by-default authorization policy and a hash-chained audit log, modelled on OpenConfig gNSI ([SECURITY.md](SECURITY.md)).
 > - **Try it:** `claude mcp add --scope user llm-tools -- llm-mcp`, then `llm-mcp --check`.
+
+**▶ [Try the live demo](https://tools.130-210-42-157.sslip.io/)**: a web page that calls three of the tools (SQL, regex, commit messages) through this server's `/mcp` endpoint. The demo runs on a free cloud model; run it yourself and it uses your own llama.cpp server (or the cloud, if you give it a key).
 
 **Project 7.1** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#level-7--new-stack-adjacent-technologies). Every tool built in this setup, offered as one [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code (local or cloud) and any other MCP client can call them:
 
