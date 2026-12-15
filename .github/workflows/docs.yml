@@ -24,7 +24,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install -q mkdocs-material==9.5.49
       - run: ./build-docs.sh && mkdocs build --strict
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with: {path: site}
   deploy:
     needs: build
